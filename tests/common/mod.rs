@@ -32,13 +32,12 @@ impl Relay {
         Self::with(&[]).await
     }
     pub async fn with(env: &[(&str, &str)]) -> Relay {
-        // the kernel may offer a port again before another test's relay listens on it
-        static TAKEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+        // below the range outgoing connections use, or one could take the port while a test restarts its relay
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
         let port = loop {
-            let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            let mut t = TAKEN.lock().unwrap();
-            if !t.contains(&p) {
-                t.push(p);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = 12_000 + (std::process::id() as u16 % 180) * 100 + n % 100;
+            if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
                 break p;
             }
         };
