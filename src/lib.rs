@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod conn;
 pub mod event;
+pub mod fetch;
 pub mod filter;
 pub mod geo;
 pub mod groups;

@@ -8,7 +8,7 @@ repository = "https://github.com/beamhop/relay"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "fs"] }
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
@@ -33,11 +33,18 @@ ipnet = { version = "2", features = ["serde"] }
 socket2 = "0.6"
 negentropy = "0.5"
 maxminddb = "0.27"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+memmap2 = "0.9"
+memchr = "2"
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 
 [profile.release]
 lto = "fat"
