@@ -20,6 +20,7 @@ const HELP: &str = "beamhop - Nostr relay, Blossom media server and admin panel
   beamhop admin remove <npub|hex>       remove the role, sign-ins and sessions
   beamhop admin password <npub|hex>     set a password (read from stdin)
   beamhop user ban|unban <npub|hex> [--reason text]
+  beamhop settings ['<json>']           show the runtime settings, or change some
   beamhop export [--filter '<json>']    write events as JSON lines to stdout
   beamhop import [--skip-policies]      read events as JSON lines from stdin
   beamhop compact <folder>              write a compacted copy of the database
@@ -174,6 +175,11 @@ fn run() -> Result<(), String> {
                     u.ban_reason = None;
                 }).await?;
                 println!("unbanned {}", npub(&pk));
+            }
+            ["settings"] => println!("{}", serde_json::to_string_pretty(&**app.settings()).unwrap()),
+            ["settings", patch] => {
+                let v = serde_json::from_str(patch).map_err(|e| format!("not JSON: {e}"))?;
+                app.update_settings(&v).await?;
             }
             ["export"] => {
                 let f = match opt("--filter") {

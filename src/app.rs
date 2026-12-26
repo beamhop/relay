@@ -187,6 +187,9 @@ impl App {
                 own = true;
             }
         }
+        if limit == 0.0 {
+            return None;
+        }
         let busy = "rate-limited: too many requests";
         if !self.rate.take(self.rate.key("req", &[&c.id.to_le_bytes()]), limit, limit.min(120.0), 1.0) {
             return Some(busy);
