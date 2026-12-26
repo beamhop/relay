@@ -1,0 +1,55 @@
+[package]
+name = "beamhop"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "A fast, low-memory Nostr relay with a Blossom media server and admin panel"
+repository = "https://github.com/beamhop/relay"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "fs"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+heed = { version = "0.22", default-features = false }
+secp256k1 = { version = "0.31", features = ["global-context", "rand", "hashes"] }
+sha2 = { version = "0.10", features = ["asm"] }
+sha1 = "0.10"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+parking_lot = "0.12"
+arc-swap = "1"
+faster-hex = "0.10"
+base64 = "0.22"
+rand = "0.9"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+hashbrown = { version = "0.15", features = ["serde"] }
+smallvec = "1"
+libc = "0.2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+bech32 = "0.11"
+ipnet = { version = "2", features = ["serde"] }
+socket2 = "0.6"
+negentropy = "0.5"
+maxminddb = "0.27"
+mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.bench]
+debug = true
+
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
