@@ -120,7 +120,7 @@ async fn upload_and_download() {
     assert_eq!(j["nip94"], json!([["url", url], ["m", "image/png"], ["x", h], ["size", d.len().to_string()]]));
     assert!(j["uploaded"].as_u64().unwrap().abs_diff(now()) < 5);
     assert_eq!(put(&r, &u, &d, "").await.status, 200);
-    assert_eq!(files(&r), [h.clone()]);
+    assert_eq!(files(&r), std::slice::from_ref(&h));
     assert!(r.dir.join(format!("data/blobs/{}/{}/{h}", &h[..2], &h[2..4])).exists());
 
     for path in [format!("/{h}"), format!("/{h}.png"), format!("/{h}.tar.gz")] {
