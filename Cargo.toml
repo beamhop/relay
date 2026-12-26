@@ -2,6 +2,7 @@
 name = "beamhop"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.98"
 license = "MIT"
 description = "A fast, low-memory Nostr relay with a Blossom media server and admin panel"
 repository = "https://github.com/beamhop/relay"

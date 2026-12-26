@@ -59,7 +59,7 @@ fn jpeg(p: &Path) -> Option<(DynamicImage, Orientation)> {
         PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, b)?),
         // the decoder has already undone Adobe's inversion
         PixelFormat::CMYK32 => {
-            let rgb = b.chunks_exact(4).flat_map(|c| [0, 1, 2].map(|i| ((255 - c[i] as u32) * (255 - c[3] as u32) / 255) as u8)).collect();
+            let rgb = b.as_chunks::<4>().0.iter().flat_map(|c| [0, 1, 2].map(|i| ((255 - c[i] as u32) * (255 - c[3] as u32) / 255) as u8)).collect();
             DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb)?)
         }
         _ => return None,
@@ -412,7 +412,7 @@ mod tests {
         let scan = [seg(0xda, &[1, 2, 3]), vec![9, 9, 0xff, 0, 7, 0xff, 0xd0, 5, 0xff, 0xd9]].concat();
         let make = |parts: &[Vec<u8>]| [vec![0xff, 0xd8], parts.concat(), scan.clone()].concat();
         let app0 = seg(0xe0, b"JFIF\0");
-        let clean = make(&[app0.clone()]);
+        let clean = make(std::slice::from_ref(&app0));
         assert_eq!(strip_all(&clean, "image/jpeg"), None);
         assert_eq!(strip_all(&make(&[app0.clone(), seg(0xe1, &exif(1)), seg(0xfe, b"hi")]), "image/jpeg"), Some(clean.clone()));
         // a rotation stays, alone

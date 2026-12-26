@@ -24,7 +24,7 @@ docker run -d --name beamhop -p 3334:3334 -v beamhop-data:/data \
   -e BEAMHOP_OWNERS=npub1... -e BEAMHOP_PUBLIC_URL=https://relay.example.com beamhop
 ```
 
-From source (Rust 1.89+, a C compiler, and [Bun](https://bun.sh) for the admin panel):
+From source (Rust 1.98+, a C compiler, and [Bun](https://bun.sh) for the admin panel):
 
 ```sh
 (cd ui && bun install && bun run build)

@@ -48,8 +48,11 @@ async fn edit<T: Send + 'static>(app: &App, pk: &Key32, f: impl FnOnce(&mut Logi
 pub async fn forget_logins(app: &App, pk: Key32) -> Result<(), String> {
     end_sessions(app, |_, s| s.pubkey == hex(&pk)).await?;
     app.writer.run(move |w| {
-        w.kv_del("login", &hex(&pk))?;
-        Ok(())
+        let l: Logins = w.kv_get("login", &hex(&pk))?.unwrap_or_default();
+        for k in &l.passkeys {
+            w.kv_del("passkey", &hex(&sha256(k.id.as_bytes())))?;
+        }
+        w.kv_del("login", &hex(&pk)).map(|_| ())
     }).await
 }
 async fn end_sessions(app: &App, pick: impl Fn(&str, &Session) -> bool) -> Result<usize, String> {
