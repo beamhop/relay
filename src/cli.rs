@@ -272,6 +272,7 @@ async fn start(cfg: Config) -> Result<(), String> {
     let (app, writer) = App::open(cfg, tokio::runtime::Handle::current())?;
     crate::jobs::start(&app);
     crate::admin::start(&app);
+    crate::blossom::start(&app);
     crate::plugins::start(&app);
     if app.cfg.admin && app.users.owners().is_empty() && !app.users.all().iter().any(|u| u.1.role == Some(Role::Owner)) {
         crate::log::warn("admin", "no owner yet: set BEAMHOP_OWNERS=npub1... or run `beamhop admin add npub1... --role owner`");

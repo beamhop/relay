@@ -46,6 +46,13 @@ pub struct BlossomConfig {
     pub uploads_per_minute_per_pubkey: u32,
     pub max_concurrent_uploads: usize,
     pub max_concurrent_uploads_per_ip: usize,
+    /// an upload or mirror source that sends nothing for this long is cut off
+    pub upload_stall_ms: u64,
+    /// time for a whole BUD-04 mirror transfer
+    pub mirror_timeout_ms: u64,
+    pub mirror_ports: Vec<u16>,
+    /// lets mirroring reach this machine and private networks, on any port
+    pub mirror_allow_private: bool,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -61,7 +68,8 @@ pub struct S3Config {
 impl Default for BlossomConfig {
     fn default() -> Self {
         BlossomConfig { enabled: true, path: None, s3: None, uploads_per_minute_per_ip: 60, uploads_per_minute_per_pubkey: 60,
-            max_concurrent_uploads: 32, max_concurrent_uploads_per_ip: 4 }
+            max_concurrent_uploads: 32, max_concurrent_uploads_per_ip: 4, upload_stall_ms: 15_000, mirror_timeout_ms: 30_000,
+            mirror_ports: vec![80, 443], mirror_allow_private: false }
     }
 }
 impl Default for Config {

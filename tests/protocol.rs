@@ -199,11 +199,12 @@ async fn negentropy_sync() {
     let mut c = r.connect().await;
     let mut mine = NegentropyStorageVector::new();
     let mut missing = Vec::new();
+    let t = now();
     for i in 0..100u64 {
-        let e = event(&key(1), 1, now() - i, &[], &i.to_string());
+        let e = event(&key(1), 1, t - i, &[], &i.to_string());
         c.accept(&e).await;
         let id = beamhop::util::unhex::<32>(e["id"].as_str().unwrap()).unwrap();
-        if i % 10 == 0 { missing.push(Id::from_byte_array(id)) } else { mine.insert(now() - i, Id::from_byte_array(id)).unwrap() }
+        if i % 10 == 0 { missing.push(Id::from_byte_array(id)) } else { mine.insert(t - i, Id::from_byte_array(id)).unwrap() }
     }
     mine.seal().unwrap();
     let mut n = Negentropy::owned(mine, 0).unwrap();

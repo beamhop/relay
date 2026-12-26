@@ -185,6 +185,19 @@ pub fn listen(host: &str, port: u16) -> Result<TcpListener, String> {
 
 /// Requests being answered, for a graceful stop.
 pub static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Counts down on drop: hyper drops the handler when the client goes away.
+struct Active;
+impl Active {
+    fn new() -> Active {
+        ACTIVE.fetch_add(1, Relaxed);
+        Active
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Relaxed);
+    }
+}
 
 pub async fn run(app: Arc<App>, l: TcpListener) {
     loop {
@@ -201,10 +214,8 @@ pub async fn run(app: Arc<App>, l: TcpListener) {
         let svc = hyper::service::service_fn(move |r| {
             let app = app.clone();
             async move {
-                ACTIVE.fetch_add(1, Relaxed);
-                let resp = handle(app, r, peer.ip()).await;
-                ACTIVE.fetch_sub(1, Relaxed);
-                Ok::<_, Infallible>(resp)
+                let _active = Active::new();
+                Ok::<_, Infallible>(handle(app, r, peer.ip()).await)
             }
         });
         let c = hyper::server::conn::http1::Builder::new()
