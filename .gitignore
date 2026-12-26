@@ -1,5 +1,6 @@
 /target
 node_modules/
 /data/
+/ui/dist/
 *.log
 .DS_Store

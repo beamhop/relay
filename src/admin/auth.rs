@@ -175,7 +175,7 @@ fn open_challenge(app: &App, purpose: &str, c: &str) -> R<()> {
     let expired = || E(401, "the sign-in request expired, try again".into(), Some("invalid_challenge"));
     let (body, sig) = c.rsplit_once('.').ok_or_else(expired)?;
     let exp: u64 = body.rsplit_once('.').and_then(|b| b.1.parse().ok()).ok_or_else(expired)?;
-    if !ct_eq(sig.as_bytes(), mac(app, &format!("{purpose}|{body}"))[..32].as_bytes()) || exp < now() {
+    if !ct_eq(sig.as_bytes(), &mac(app, &format!("{purpose}|{body}")).as_bytes()[..32]) || exp < now() {
         return Err(expired());
     }
     if app.admin.used.lock().insert(c.to_string(), exp + 1).is_some() {

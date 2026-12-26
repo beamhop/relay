@@ -18,14 +18,14 @@ pub fn start(app: &Arc<App>) {
             t.tick().await;
             n += 1;
             a.metrics.tick();
-            if n % 5 == 0 {
+            if n.is_multiple_of(5) {
                 flush_seen(&a);
             }
-            if n % 15 == 0 {
+            if n.is_multiple_of(15) {
                 keepalive(&a);
                 purge_expired(&a);
             }
-            if n % 30 == 0 {
+            if n.is_multiple_of(30) {
                 minute(&a);
             }
         }

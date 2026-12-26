@@ -1,0 +1,71 @@
+# How it works
+
+One process, one port, one LMDB database. The numbers behind these choices are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Threads
+
+| Threads | Do |
+| --- | --- |
+| network (one per core) | HTTP, WebSocket framing, parsing, checks, signatures |
+| `query-*` (one per core) | stored queries, COUNT, sync |
+| `writer` | every database write |
+| `delivery` | answers (`OK`) and live delivery after each commit |
+| `plugin-clock` | only while a plugin is enabled: stops calls that take too long |
+
+## An event's path
+
+1. `conn.rs` reads a frame into a buffer shared by all connections on that thread. Nothing is kept for a connection
+   between complete messages.
+2. `event.rs` parses it and builds a *record*: fixed header, a 17-byte key per single-letter tag, then the event's JSON.
+   The same bytes are matched against filters, stored, and sent to clients.
+3. `app.rs` (`admit`) runs the checks, cheapest first; the signature check comes after everything that could refuse the
+   event more cheaply. Then plugins, then the built-in content rules.
+4. `writer.rs` commits. While one transaction is being synced to disk, new events queue up and go into the next one
+   together, so throughput rises with load and every `OK` still means "on disk".
+5. `hub.rs` finds the subscriptions that want it. Each filter is indexed by its most selective condition, so an event is
+   compared with a few candidates, not with every open subscription.
+
+## Storage (`store.rs`)
+
+Events are numbered in order of arrival. Index keys end in `created_at | number`, so reading an index backwards gives
+newest first:
+
+| Index | Key prefix |
+| --- | --- |
+| `id` | id |
+| `time` | |
+| `author`, `author_kind` | pubkey, pubkey + kind |
+| `kind` | kind |
+| `tag` | letter + hash of the value |
+| `replace` | hash of kind + pubkey + `d` → current version |
+| `expiry` | expiration time |
+| `terms` | search word → compressed event numbers |
+
+Prefixes are cut to 8 bytes. Every candidate is checked against the whole filter, so a collision costs one lookup.
+Tag hashes are seeded per database, so nobody can prepare collisions.
+
+`kv` holds everything else as JSON: settings, users, sessions, groups, reports, audit log, metrics history.
+
+## Queries (`query.rs`)
+
+A REQ runs in slices of about 10 ms or 128 KB. Between slices it holds no snapshot and no memory beyond its position, so
+slow readers and huge results can't exhaust anything. The next slice only runs once the client took the previous one.
+
+Subscriptions are registered before the first snapshot is taken. Live events that arrive while stored ones are still being
+sent are held back, and dropped if the snapshot already contained them, so nothing is missed or sent twice.
+
+## Search (`search.rs`)
+
+Built in the background by the writer when it is idle, about two bytes per word. A search walks the rarest word's list
+and checks the other words on the events themselves.
+
+## What is kept in memory
+
+Connections and their subscriptions, people with a record (roles, bans, allow list), groups, settings, and rate limits.
+Resident memory also counts database pages the system has cached; it takes those back whenever it needs memory. The panel
+and `/metrics` show both numbers.
+
+## Unsafe code
+
+Opening LMDB, `getrusage`, `setrlimit`, `prctl`, and a zeroed struct for each of the libc calls. Signature checks and LMDB are C
+libraries (libsecp256k1, LMDB). Everything else is safe Rust.

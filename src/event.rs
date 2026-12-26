@@ -358,7 +358,7 @@ impl<'a> EventRef<'a> {
     }
     pub fn tag_keys(&self) -> impl Iterator<Item = (u8, &'a K16)> + 'a {
         let b: &'a [u8] = &self.0[HEAD..HEAD + self.ntags() * 17];
-        b.chunks_exact(17).map(|c| (c[0], c[1..].try_into().unwrap()))
+        b.as_chunks::<17>().0.iter().map(|c| (c[0], c[1..].try_into().unwrap()))
     }
     pub fn has_tag(&self, letter: u8, key: &K16) -> bool {
         self.tag_keys().any(|(l, k)| l == letter && k == key)

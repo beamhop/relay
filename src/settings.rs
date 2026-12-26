@@ -190,7 +190,7 @@ impl Settings {
             return Err("blossom.maxUploadBytes must be at least 1".into());
         }
         for r in &self.retention.rules {
-            if r.max_age_days.is_some_and(|d| !(d >= 0.0)) {
+            if r.max_age_days.is_some_and(|d| d.is_nan() || d < 0.0) {
                 return Err("a retention rule's maxAgeDays can't be negative".into());
             }
             if r.exempt_pubkeys.iter().any(|p| crate::util::parse_pubkey(p).is_none()) {

@@ -39,12 +39,12 @@ fn event(i: usize, base: u64, keys: &[Keypair]) -> Ev {
     let hexid = |s: &mut u64| hex(&beamhop::util::sha256(&((rnd(s) % 5000) as u64).to_be_bytes()));
     let mut t = Tags::default();
     let kind = match rnd(&mut s) % 10 { 0..=3 => 7, 4 => 6, _ => 1 };
-    if kind != 1 || rnd(&mut s) % 2 == 0 {
+    if kind != 1 || rnd(&mut s).is_multiple_of(2) {
         t.push(["e", &hexid(&mut s), "wss://relay.example.com", "root"]);
         t.push(["p", &hex(&keys[rnd(&mut s) % AUTHORS].x_only_public_key().0.serialize())]);
     }
     const W: [&str; 24] = ["nostr", "bitcoin", "relay", "today", "the", "a", "of", "good", "morning", "zap", "coffee", "people", "building", "open", "protocol", "client", "and", "to", "with", "🎉", "really", "nice", "network", "freedom"];
-    if rnd(&mut s) % 5 == 0 {
+    if rnd(&mut s).is_multiple_of(5) {
         t.push(["t", W[rnd(&mut s) % 24]]);
     }
     let mut c = String::new();

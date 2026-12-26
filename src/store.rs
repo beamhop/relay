@@ -7,7 +7,7 @@ use crate::event::{Ev, Event, EventRef, K16, is_addressable, is_replaceable, k16
 use crate::filter::Filter;
 use crate::util::Key32;
 use heed::types::{Bytes, U64};
-use heed::{BoxedError, Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn, WithoutTls};
+use heed::{BoxedError, Database, Env, EnvFlags, EnvOpenOptions, IntegerComparator, RoTxn, RwTxn, WithoutTls};
 use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 type Db = Database<Bytes, Bytes>;
-type EvDb = Database<U64<heed::byteorder::NativeEndian>, Bytes>;
+type EvDb = Database<U64<heed::byteorder::NativeEndian>, Bytes, IntegerComparator>;
 pub type Res<T> = Result<T, heed::Error>;
 pub type RTxn<'a> = RoTxn<'a, WithoutTls>;
 
@@ -112,7 +112,7 @@ impl Store {
         let (by_id, by_time, by_author, by_author_kind) = (db("id")?, db("time")?, db("author")?, db("author_kind")?);
         let (by_kind, by_tag, replace, tomb) = (db("kind")?, db("tag")?, db("replace")?, db("tomb")?);
         let (expiry, terms, kv, seen) = (db("expiry")?, db("terms")?, db("kv")?, db("seen")?);
-        let ev: EvDb = env.database_options().types().flags(DatabaseFlags::INTEGER_KEY).name("event").create(&mut w)?;
+        let ev: EvDb = env.database_options().types().key_comparator::<IntegerComparator>().name("event").create(&mut w)?;
         let seed = match kv.get(&w, b"meta\0seed")? {
             Some(b) => u64::from_le_bytes(b.try_into().unwrap_or_default()),
             None => {
@@ -652,8 +652,7 @@ impl Store {
         let mut group: Vec<(Key32, u64, usize)> = Vec::new();
         let mut steps = 0u32;
         let mut skipped = Some(0);
-        loop {
-            let Some(at) = scans.iter().filter_map(|(_, s)| s.head()).max() else { break };
+        while let Some(at) = scans.iter().filter_map(|(_, s)| s.head()).max() {
             group.clear();
             for (i, s) in &mut scans {
                 let mut last = u64::MAX;

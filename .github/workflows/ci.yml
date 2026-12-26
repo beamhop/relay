@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target\nplugins -> plugins/target"
+      - run: cd ui && bun install --frozen-lockfile && bun run check && bun run test && bun run build
+      - run: cd plugins && cargo test && cargo build --release --target wasm32-unknown-unknown -p spam-filter
+      - run: cargo clippy --all-targets --profile fast -- -D warnings
+      - run: cargo test --profile fast

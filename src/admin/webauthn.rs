@@ -25,7 +25,7 @@ enum Cbor {
     Map(Vec<(Cbor, Cbor)>),
     Other,
 }
-fn cbor<'a>(b: &'a [u8], depth: u8) -> Option<(Cbor, &'a [u8])> {
+fn cbor(b: &[u8], depth: u8) -> Option<(Cbor, &[u8])> {
     if depth > 8 {
         return None;
     }

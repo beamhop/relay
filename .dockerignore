@@ -1,0 +1,6 @@
+target
+plugins/target
+ui/node_modules
+ui/dist
+data
+.git

@@ -49,10 +49,7 @@ pub fn open(app: &Arc<App>, me: Me, r: &Req) -> R<Resp> {
                         return;
                     }
                     budget = 100;
-                    match tx.try_send(frame("snapshot", &api::snapshot(&app))) {
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-                        _ => {}
-                    }
+                    if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = tx.try_send(frame("snapshot", &api::snapshot(&app))) { return }
                 }
                 n = notices.recv() => {
                     let msg = match n {

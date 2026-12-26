@@ -20,7 +20,7 @@ async fn publish_and_query() {
     // stored exactly as signed, unicode and control characters included
     let odd = event(&key(1), 1, t, &[&["alt", "a\"b\\\n\u{1}"]], "tab\t \u{7f} 🎉 \u{2028} </script>");
     a.accept(&odd).await;
-    assert_eq!(b.query(json!([{ "ids": [odd["id"]] }])).await, [odd.clone()]);
+    assert_eq!(b.query(json!([{ "ids": [odd["id"]] }])).await, std::slice::from_ref(&odd));
     assert_eq!(a.publish(&odd).await, (true, "duplicate: already have this event".into()));
     // live delivery once per subscription, in both the stored and the live part
     assert_eq!(b.open("live", json!([{ "kinds": [1], "limit": 1 }, { "#t": ["y"], "limit": 0 }])).await.len(), 1);

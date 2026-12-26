@@ -157,8 +157,8 @@ impl Plugins {
                 crate::log::info(&format!("plugin:{}", c.data().name), &String::from_utf8_lossy(&s[..s.len().min(2000)]));
             }
         }).map_err(err)?;
-        l.func_wrap("beamhop", "now_ms", || crate::util::now_ms()).map_err(err)?;
-        l.func_wrap("beamhop", "random", || rand::random::<u64>()).map_err(err)?;
+        l.func_wrap("beamhop", "now_ms", crate::util::now_ms).map_err(err)?;
+        l.func_wrap("beamhop", "random", rand::random::<u64>).map_err(err)?;
         // a small store of the plugin's own, kept across restarts
         l.func_wrap("beamhop", "kv_set", |mut c: Caller<Host>, ka: u32, kn: u32, va: u32, vn: u32| {
             let (Some(k), Some(v)) = (guest(&mut c, ka, kn), guest(&mut c, va, vn)) else { return };
