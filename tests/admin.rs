@@ -1,0 +1,287 @@
+//! The admin API: sign-in, roles, moderation, settings, and NIP-86.
+mod common;
+use beamhop::util::{hex, now};
+use common::*;
+use serde_json::{Value, json};
+
+struct Browser<'a> {
+    r: &'a Relay,
+    cookie: String,
+}
+impl Browser<'_> {
+    async fn send(&self, method: &str, path: &str, body: Value) -> Reply {
+        let b = if body.is_null() { String::new() } else { body.to_string() };
+        self.r.request(method, &format!("/admin/api/{path}"), &[("Cookie", &self.cookie), ("X-Requested-With", "beamhop"), ("Content-Type", "application/json")], b.as_bytes()).await
+    }
+}
+fn cookie(r: &Reply) -> String {
+    r.header("set-cookie").unwrap().split(';').next().unwrap().into()
+}
+async fn sign_in<'a>(r: &'a Relay, k: &secp256k1::Keypair) -> Result<Browser<'a>, Reply> {
+    let c = r.get("/admin/api/auth/challenge").await.json();
+    let e = event(k, 27235, now(), &[&["u", c["url"].as_str().unwrap()], &["method", "POST"], &["challenge", c["challenge"].as_str().unwrap()]], "");
+    let x = r.request("POST", "/admin/api/auth/nostr", &[("X-Requested-With", "beamhop"), ("Content-Type", "application/json")], json!({ "event": e }).to_string().as_bytes()).await;
+    if x.status != 200 {
+        return Err(x);
+    }
+    assert!(x.header("set-cookie").unwrap().contains("HttpOnly; SameSite=Strict"));
+    // the same signed event can't be replayed
+    let again = r.request("POST", "/admin/api/auth/nostr", &[("X-Requested-With", "beamhop")], json!({ "event": e }).to_string().as_bytes()).await;
+    assert_ne!(again.status, 200);
+    Ok(Browser { r, cookie: cookie(&x) })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_in() {
+    let mut r = Relay::start().await;
+    assert_eq!(r.get("/admin/api/auth/me").await.status, 401);
+    assert_eq!(sign_in(&r, &key(1)).await.err().unwrap().json()["code"], "not_admin");
+    let b = sign_in(&r, &r.owner).await.ok().unwrap();
+    let me = b.send("GET", "auth/me", Value::Null).await.json();
+    assert_eq!((me["role"].as_str(), me["pubkey"].as_str()), (Some("owner"), Some(pk(&r.owner).as_str())));
+    // another site can't act with the cookie
+    let x = r.request("PATCH", "/admin/api/settings", &[("Cookie", &b.cookie), ("Content-Type", "text/plain"), ("Origin", "https://evil.example")], b"{}").await;
+    assert_eq!(x.json()["code"], "csrf");
+    // password with a second factor
+    assert_eq!(b.send("POST", "auth/password/set", json!({ "password": "short" })).await.status, 400);
+    assert_eq!(b.send("POST", "auth/password/set", json!({ "password": "correct horse battery" })).await.status, 200);
+    let login = async |v: Value| r.request("POST", "/admin/api/auth/password", &[("X-Requested-With", "beamhop"), ("Content-Type", "application/json")], v.to_string().as_bytes()).await;
+    assert_eq!(login(json!({ "login": pk(&r.owner), "password": "wrong password" })).await.status, 401);
+    let p = login(json!({ "login": pk(&r.owner), "password": "correct horse battery" })).await;
+    assert_eq!(p.status, 200, "{}", p.text());
+    let sessions = b.send("GET", "auth/sessions", Value::Null).await.json();
+    assert_eq!(sessions["items"].as_array().unwrap().len(), 2);
+    assert_eq!(b.send("POST", "auth/sessions/end-others", Value::Null).await.json()["ended"], 1);
+    let b2 = Browser { r: &r, cookie: cookie(&p) };
+    assert_eq!(b2.send("GET", "auth/me", Value::Null).await.status, 401);
+    let t = b.send("POST", "auth/totp/setup", json!({})).await.json();
+    assert!(t["uri"].as_str().unwrap().contains(t["secret"].as_str().unwrap()));
+    assert_eq!(b.send("POST", "auth/totp/enable", json!({ "code": "000000" })).await.json()["code"], "invalid_totp");
+    let o = b.send("POST", "auth/passkey/register/options", json!({})).await.json();
+    assert_eq!(o["rp"]["id"], "127.0.0.1");
+    // sessions survive a restart, and end on logout
+    let c = b.cookie.clone();
+    r.signal("-TERM");
+    r.boot().await;
+    let b = Browser { r: &r, cookie: c };
+    assert_eq!(b.send("GET", "auth/me", Value::Null).await.status, 200);
+    assert_eq!(b.send("POST", "auth/logout", Value::Null).await.status, 200);
+    assert_eq!(b.send("GET", "auth/me", Value::Null).await.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roles_and_moderation() {
+    let r = Relay::start().await;
+    let (own, admin, moderator, user) = (r.owner, key(11), key(12), key(13));
+    let role = async |by: &secp256k1::Keypair, who: &secp256k1::Keypair, role: Value| r.api(by, "PUT", &format!("/admin/api/users/{}/role", pk(who)), json!({ "role": role })).await;
+    assert_eq!(role(&own, &admin, json!("admin")).await.status, 200);
+    assert_eq!(role(&own, &moderator, json!("moderator")).await.status, 200);
+    assert_eq!(role(&admin, &user, json!("viewer")).await.status, 403);
+    assert_eq!(role(&own, &own, json!(null)).await.json()["code"], "config_owner");
+    let mut c = r.connect().await;
+    let spam = note(&user, "spam");
+    c.accept(&spam).await;
+    c.accept(&note(&admin, "from an admin")).await;
+    c.auth(&user).await;
+    // ranks: a moderator can't touch an admin, or their posts
+    let ban = async |by: &secp256k1::Keypair, who: &secp256k1::Keypair, v: Value| r.api(by, "POST", &format!("/admin/api/users/{}/ban", pk(who)), v).await;
+    assert_eq!(ban(&moderator, &admin, json!({})).await.json()["code"], "forbidden_target");
+    assert_eq!(ban(&user, &moderator, json!({})).await.status, 401);
+    let b = ban(&moderator, &user, json!({ "reason": "spam", "deleteEvents": true })).await;
+    assert_eq!((b.status, b.json()["status"].as_str()), (200, Some("banned")), "{}", b.text());
+    while c.next().await.is_some_and(|m| !m.is_close()) {}
+    let mut c = r.connect().await;
+    c.refuse(&note(&user, "more"), "blocked: pubkey is banned (spam)").await;
+    assert!(c.query(json!([{ "authors": [pk(&user)] }])).await.is_empty());
+    r.api(&moderator, "POST", &format!("/admin/api/users/{}/unban", pk(&user)), json!({})).await;
+    r.api(&moderator, "POST", &format!("/admin/api/users/{}/mute", pk(&user)), json!({})).await;
+    c.accept(&note(&user, "into the void")).await;
+    assert!(c.query(json!([{ "authors": [pk(&user)] }])).await.is_empty());
+    r.api(&moderator, "POST", &format!("/admin/api/users/{}/unmute", pk(&user)), json!({})).await;
+    // bulk, with what was refused
+    let x = r.api(&moderator, "POST", "/admin/api/users/bulk", json!({ "pubkeys": [pk(&user), pk(&admin), "junk"], "action": "add-tag", "tag": "watch" })).await.json();
+    assert_eq!((x["ok"].as_u64(), x["failed"].as_array().unwrap().len()), (Some(1), 2), "{x}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let l = r.api(&own, "GET", "/admin/api/users?tag=watch", Value::Null).await.json();
+    assert_eq!((l["total"].as_u64(), l["items"][0]["pubkey"].as_str()), (Some(1), Some(pk(&user).as_str())));
+    // reports: the reported event's author is the subject, whatever the p tag claims
+    let bad = note(&user, "bad thing");
+    c.accept(&bad).await;
+    let rep = event(&key(20), 1984, now(), &[&["e", bad["id"].as_str().unwrap(), "illegal"], &["p", &pk(&admin)]], "look");
+    c.accept(&rep).await;
+    let q = r.api(&moderator, "GET", "/admin/api/reports?status=open", Value::Null).await.json();
+    assert_eq!((q["total"].as_u64(), q["items"][0]["type"].as_str(), q["items"][0]["targetPubkey"].as_str(), q["items"][0]["claimedPubkey"].as_str()),
+        (Some(1), Some("illegal"), Some(pk(&user).as_str()), Some(pk(&admin).as_str())));
+    let x = r.api(&moderator, "POST", &format!("/admin/api/reports/{}/resolve", rep["id"].as_str().unwrap()), json!({ "action": "delete-and-ban" })).await;
+    assert_eq!(x.json()["status"], "resolved", "{}", x.text());
+    c.refuse(&note(&user, "x"), "blocked").await;
+    assert_eq!(r.api(&moderator, "GET", "/admin/api/reports?status=open", Value::Null).await.json()["total"], 0);
+    // everything left a trace
+    let a = r.api(&own, "GET", "/admin/api/audit?limit=100", Value::Null).await.json();
+    let actions: Vec<&str> = a["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for want in ["user.role", "user.ban", "user.mute", "user.bulk.add-tag", "report.resolve"] {
+        assert!(actions.contains(&want), "{want} missing in {actions:?}");
+    }
+    assert_eq!(r.api(&moderator, "GET", "/admin/api/audit", Value::Null).await.status, 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_take_effect() {
+    let r = Relay::start().await;
+    let mut c = r.connect().await;
+    assert_eq!(r.api(&r.owner, "PATCH", "/admin/api/settings", json!({ "limits": { "maxLimit": 0 } })).await.status, 400);
+    r.settings(json!({ "info": { "name": "Test <relay>" }, "moderation": { "kindBlocklist": [7], "wordFilters": [
+        { "id": "a", "pattern": "casino" }, { "id": "b", "pattern": "^vi.gra", "isRegex": true, "action": "shadow" }, { "id": "c", "pattern": "maybe", "action": "report" }] } })).await;
+    let n = r.request("GET", "/", &[("Accept", "application/nostr+json")], b"").await;
+    assert_eq!(n.json()["name"], "Test <relay>");
+    assert!(r.get("/").await.text().contains("Test &#60;relay&#62;"));
+    c.refuse(&event(&key(1), 7, now(), &[], "+"), "blocked: kind 7").await;
+    c.refuse(&note(&key(1), "best CASINO ever"), "blocked: content").await;
+    let hidden = note(&key(1), "Viagra");
+    c.accept(&hidden).await;
+    assert!(c.query(json!([{ "ids": [hidden["id"]] }])).await.is_empty());
+    c.accept(&note(&key(1), "maybe fine")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(r.api(&r.owner, "GET", "/admin/api/reports", Value::Null).await.json()["total"], 1);
+    // access modes
+    r.settings(json!({ "access": { "mode": "invite" } })).await;
+    c.refuse(&note(&key(2), "hi"), "restricted: this relay is invite-only").await;
+    let i = r.api(&r.owner, "POST", "/admin/api/invites", json!({ "maxUses": 1 })).await.json()["items"][0].clone();
+    assert!(r.get(&format!("/invite/{}", i["code"].as_str().unwrap())).await.text().contains("Join Test"));
+    let join = async |k: u8| r.api(&key(k), "POST", "/invite/redeem", json!({ "code": i["code"] })).await;
+    assert_eq!(join(2).await.json()["ok"], true);
+    assert_eq!(join(3).await.status, 400);
+    c.accept(&note(&key(2), "hi")).await;
+    c.accept(&event(&key(3), 1, now(), &[&["p", &pk(&key(2))]], "hello member")).await;
+    r.settings(json!({ "access": { "mode": "auth-required" } })).await;
+    c.send(json!(["REQ", "x", {}])).await;
+    assert!(c.recv().await[2].as_str().unwrap().starts_with("auth-required"));
+    c.refuse(&note(&key(2), "hi 2"), "auth-required").await;
+    c.auth(&key(2)).await;
+    c.accept(&note(&key(2), "hi 3")).await;
+    r.settings(json!({ "access": { "mode": "public" }, "limits": { "minPowDifficulty": 8, "eventsPerMinute": 3 } })).await;
+    c.refuse(&event(&key(4), 1, now(), &[], "no work"), "pow:").await;
+    r.settings(json!({ "limits": { "minPowDifficulty": 0 } })).await;
+    let mut limited = 0;
+    for i in 0..6 {
+        limited += c.publish(&note(&key(5), &format!("n{i}"))).await.1.starts_with("rate-limited") as u32;
+    }
+    assert_eq!(limited, 3);
+    // NIP-05
+    r.api(&r.owner, "PATCH", &format!("/admin/api/users/{}", pk(&key(2))), json!({ "nip05Name": "bob" })).await;
+    let n = r.get("/.well-known/nostr.json?name=bob").await.json();
+    assert_eq!(n["names"]["bob"], pk(&key(2)));
+    // retention
+    r.settings(json!({ "retention": { "rules": [{ "id": "x", "kinds": [1], "maxPerPubkey": 1 }] } })).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_ips_and_streams() {
+    let r = Relay::start().await;
+    let mut c = r.connect().await;
+    let lines: String = (0..50).map(|i| format!("{}\n", note(&key(1), &i.to_string()))).collect::<String>() + "junk\n";
+    let (h, p) = (r.http("/admin/api/events/import"), "/admin/api/events/import");
+    let x = r.request("POST", p, &[("Authorization", &nip98(&r.owner, &h, "POST", b"")), ("Content-Type", "application/x-ndjson")], lines.as_bytes()).await.json();
+    assert_eq!((x["imported"].as_u64(), x["rejected"].as_u64()), (Some(50), Some(1)), "{x}");
+    let e = r.api(&r.owner, "GET", "/admin/api/events/export", Value::Null).await;
+    assert_eq!(e.text().lines().count(), 50);
+    let q = r.api(&r.owner, "POST", "/admin/api/events/query", json!({ "filters": [{ "kinds": [1] }], "limit": 5 })).await.json();
+    let id = q["items"][0]["event"]["id"].as_str().unwrap().to_string();
+    assert_eq!(q["items"].as_array().unwrap().len(), 5);
+    assert_eq!(r.api(&r.owner, "DELETE", &format!("/admin/api/events/{id}"), json!({})).await.json()["deleted"], 1);
+    let d = r.api(&r.owner, "POST", "/admin/api/events/delete", json!({ "filters": [{ "authors": [pk(&key(1))] }] })).await.json();
+    assert_eq!(d["deleted"], 49);
+    // live stream
+    let (s, path) = (r.http("/admin/api/stream?events=1"), "/admin/api/stream?events=1");
+    let auth = nip98(&r.owner, &s, "GET", b"");
+    let heard = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut t = tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        t.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut all = String::new();
+        let mut b = [0; 4096];
+        while !(all.contains("event: snapshot") && all.contains("hello stream")) {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), t.read(&mut b)).await.expect(&all).unwrap();
+            all += &String::from_utf8_lossy(&b[..n]);
+        }
+    };
+    let say = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        c.accept(&note(&key(1), "hello stream")).await;
+    };
+    tokio::join!(heard, say);
+    let snap = r.api(&r.owner, "GET", "/admin/api/dashboard/snapshot", Value::Null).await.json();
+    assert_eq!((snap["totalEvents"].as_u64(), snap["connections"].as_u64()), (Some(1), Some(1)));
+    // address rules: the panel stays reachable
+    assert_eq!(r.api(&r.owner, "POST", "/admin/api/ip-rules", json!({ "cidr": "0.0.0.0/0", "action": "allow" })).await.json()["code"], "broad_allow_rule");
+    assert_eq!(r.api(&r.owner, "POST", "/admin/api/ip-rules", json!({ "cidr": "127.0.0.0/8", "action": "block", "reason": "test" })).await.status, 201);
+    while c.next().await.is_some_and(|m| !m.is_close()) {}
+    assert_eq!(r.get("/").await.status, 403);
+    assert_eq!(r.api(&r.owner, "DELETE", "/admin/api/ip-rules/127.0.0.0%2F8", Value::Null).await.status, 200);
+    assert_eq!(r.get("/").await.status, 200);
+    // connections
+    let _c = r.connect_with(&[("user-agent", "tester")]).await;
+    let l = r.api(&r.owner, "GET", "/admin/api/connections", Value::Null).await.json();
+    assert_eq!(l["items"][0]["userAgent"], "tester");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn management_rpc() {
+    let r = Relay::start().await;
+    let call = async |k: &secp256k1::Keypair, m: &str, p: Value| {
+        let b = json!({ "method": m, "params": p }).to_string();
+        let a = nip98(k, &r.http("/"), "POST", b.as_bytes());
+        r.request("POST", "/", &[("Authorization", &a), ("Content-Type", "application/nostr+json+rpc")], b.as_bytes()).await
+    };
+    assert_eq!(call(&key(1), "supportedmethods", json!([])).await.status, 403);
+    assert!(call(&r.owner, "supportedmethods", json!([])).await.json()["result"].as_array().unwrap().contains(&json!("banpubkey")));
+    let mut c = r.connect().await;
+    let e = note(&key(2), "x");
+    c.accept(&e).await;
+    assert_eq!(call(&r.owner, "banevent", json!([e["id"], "no"])).await.json()["result"], true);
+    c.refuse(&e, "blocked").await;
+    assert_eq!(call(&r.owner, "listbannedevents", json!([])).await.json()["result"][0]["reason"], "no");
+    call(&r.owner, "allowevent", json!([e["id"]])).await;
+    c.accept(&e).await;
+    call(&r.owner, "banpubkey", json!([pk(&key(2)), "bye"])).await;
+    assert_eq!(call(&r.owner, "listbannedpubkeys", json!([])).await.json()["result"], json!([{ "pubkey": pk(&key(2)), "reason": "bye" }]));
+    call(&r.owner, "allowpubkey", json!([pk(&key(2))])).await;
+    c.accept(&note(&key(2), "back")).await;
+    call(&r.owner, "changerelayname", json!(["Renamed"])).await;
+    call(&r.owner, "disallowkind", json!([42])).await;
+    c.refuse(&event(&key(2), 42, now(), &[], ""), "blocked: kind 42").await;
+    assert!(call(&r.owner, "nope", json!([])).await.json()["error"].as_str().unwrap().contains("unsupported"));
+    // a token is good for one request
+    let b = json!({ "method": "listbannedpubkeys", "params": [] }).to_string();
+    let a = nip98(&r.owner, &r.http("/"), "POST", b.as_bytes());
+    let h = [("Authorization", a.as_str()), ("Content-Type", "application/nostr+json+rpc")];
+    assert_eq!(r.request("POST", "/", &h, b.as_bytes()).await.status, 200);
+    assert_eq!(r.request("POST", "/", &h, b.as_bytes()).await.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli() {
+    let mut r = Relay::start().await;
+    let mut c = r.connect().await;
+    c.accept(&note(&key(1), "keep me")).await;
+    r.signal("-TERM");
+    let (ok, out) = r.cli(&["export"], "");
+    assert!(ok && out.contains("keep me"), "{out}");
+    let extra = note(&key(2), "imported").to_string();
+    assert!(r.cli(&["import"], &format!("{extra}\n{extra}\nbroken\n")).1.contains("imported 1, already stored 1, refused 1"));
+    assert!(r.cli(&["admin", "add", &pk(&key(5)), "--role", "moderator"], "").0);
+    assert!(r.cli(&["admin", "password", &pk(&key(5))], "a long password\n").0);
+    assert!(r.cli(&["user", "ban", &pk(&key(1)), "--reason", "cli"], "").0);
+    assert!(!r.cli(&["admin", "add", "nobody"], "").0);
+    assert!(!r.cli(&["frobnicate"], "").0);
+    let dir = r.dir.join("copy/db");
+    assert!(r.cli(&["compact", dir.to_str().unwrap()], "").0);
+    r.boot().await;
+    let mut c = r.connect().await;
+    c.refuse(&note(&key(1), "x"), "blocked: pubkey is banned (cli)").await;
+    assert_eq!(c.query(json!([{}])).await.len(), 2);
+    let x = r.request("POST", "/admin/api/auth/password", &[("X-Requested-With", "beamhop"), ("Content-Type", "application/json")],
+        json!({ "login": pk(&key(5)), "password": "a long password" }).to_string().as_bytes()).await;
+    assert_eq!(x.json()["me"]["role"], "moderator");
+    let _ = hex(&[]);
+}

@@ -1,0 +1,10 @@
+[package]
+name = "beamhop-plugin"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "Write beamhop relay plugins in Rust"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

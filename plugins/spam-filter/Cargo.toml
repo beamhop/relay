@@ -1,0 +1,11 @@
+[package]
+name = "spam-filter"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+beamhop-plugin = { path = "../sdk" }

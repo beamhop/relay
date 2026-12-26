@@ -340,6 +340,7 @@ async fn route(app: Arc<App>, r: Req) -> Resp {
         },
         p if p.starts_with("/invite/") && get => invite_page(&app, &unescape(&p[8..])),
         p if (p == "/admin" || p.starts_with("/admin/")) && app.cfg.admin => crate::admin::route(app, r).await,
+        p if p.starts_with("/plugins/") => crate::plugins::route(app, r).await,
         _ => match &app.blossom {
             Some(_) => crate::blossom::route(app.clone(), r).await,
             None => reply(404, "text/plain", "not found"),

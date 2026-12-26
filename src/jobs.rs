@@ -81,9 +81,8 @@ fn minute(app: &App) {
                 if keep == 0 {
                     continue;
                 }
-                // audit entries are keyed by milliseconds
-                let scale = if ns == "audit" { 1000 } else { 1 };
-                let limit = format!("{:0w$}", (now() - keep) * scale, w = if ns == "audit" { 15 } else { 12 });
+                // audit entries are keyed by microseconds
+                let limit = if ns == "audit" { format!("{:016}", (now() - keep) * 1_000_000) } else { format!("{:012}", now() - keep) };
                 let mut old = Vec::new();
                 w.store.kv_scan(ns, None, false, |k, _| {
                     let gone = k < limit.as_str() && old.len() < 1000;
