@@ -688,7 +688,7 @@ async fn moderation() {
     // its owner may still delete it, which leaves the hash on the blocklist
     assert_eq!(del(&r, &u, &h).await.status, 200);
     let l = b.blocklist(&app);
-    assert_eq!((l.len(), &l[0]["sha256"], &l[0]["by"]), (1, &json!(h), &json!(by)));
+    assert_eq!((l.len(), &l[0]["sha256"], &l[0]["blockedBy"]), (1, &json!(h), &json!(by)));
     refused(&put(&r, &u, &d, "").await, 403, "blob is blocked on this server");
     assert!(b.unblock(&app, &h).await.unwrap() && !b.unblock(&app, &h).await.unwrap());
     tokio::time::sleep(Duration::from_millis(1100)).await;

@@ -236,6 +236,9 @@ async fn patch_user(app: &App, me: &Me, pk: &Key32, v: &Value) -> R {
 }
 
 async fn users(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) -> R {
+    if m == "GET" {
+        let _ = crate::jobs::flush_seen(app).await;
+    }
     match (m, p) {
         ("GET", ["users"]) => {
             me.need("users.view")?;
@@ -707,7 +710,7 @@ async fn media(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value)
         ("GET", ["media"]) => {
             let (limit, offset) = page(r, 50, 200);
             let q = crate::blossom::ListQuery {
-                pubkey: r.param("pubkey").map(|p| pubkey(&p)).transpose()?, status: r.param("status"), kind: r.param("type"), limit, offset,
+                pubkey: r.param("pubkey").map(|p| pubkey(&p)).transpose()?, status: r.param("status"), kind: r.param("type").map(|t| t.trim_end_matches('*').to_string()), limit, offset,
             };
             let (items, total) = tokio::task::block_in_place(|| b.list(app, q));
             Ok(json!({ "items": items, "total": total }))

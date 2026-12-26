@@ -440,7 +440,7 @@ impl Blossom {
     pub fn blocklist(&self, app: &Arc<App>) -> Vec<Value> {
         let mut v = app.store.kv_list::<meta::Block>("bblock");
         v.sort_by_key(|b| std::cmp::Reverse(b.1.at));
-        v.into_iter().map(|(sha, b)| json!({ "sha256": sha, "reason": b.reason, "by": b.by, "at": b.at })).collect()
+        v.into_iter().map(|(sha, b)| json!({ "sha256": sha, "reason": b.reason, "blockedBy": b.by, "createdAt": b.at })).collect()
     }
     pub async fn unblock(&self, app: &Arc<App>, sha: &str) -> Result<bool, String> {
         let _lock = self.locks.take(sha).await;

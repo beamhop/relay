@@ -19,7 +19,7 @@ pub fn start(app: &Arc<App>) {
             n += 1;
             a.metrics.tick();
             if n.is_multiple_of(5) {
-                flush_seen(&a);
+                drop(flush_seen(&a));
             }
             if n.is_multiple_of(15) {
                 keepalive(&a);
@@ -56,11 +56,16 @@ fn keepalive(app: &App) {
     }
 }
 
-pub fn flush_seen(app: &App) {
+/// Resolves once the counts are stored; the write itself doesn't depend on being awaited.
+pub fn flush_seen(app: &App) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let m = app.users.take_touched();
     if !m.is_empty() {
-        app.writer.submit(move |w| m.iter().try_for_each(|(pk, (at, n))| w.touch(pk, *at, *n as u64)), |_| {});
+        app.writer.submit(move |w| m.iter().try_for_each(|(pk, (at, n))| w.touch(pk, *at, *n as u64)), move |_| {
+            let _ = tx.send(());
+        });
     }
+    rx
 }
 fn purge_expired(app: &App) {
     app.writer.submit(|w| w.purge_expired(now(), 5000).map(|_| ()), |_| {});

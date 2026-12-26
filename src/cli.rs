@@ -292,7 +292,7 @@ async fn start(cfg: Config) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     server.abort();
-    crate::jobs::flush_seen(&app);
+    drop(crate::jobs::flush_seen(&app));
     let flush = app.metrics.flush();
     let _ = tokio::time::timeout(budget / 4, app.writer.run(flush)).await;
     app.hub.all().iter().for_each(|c| c.close(1001, "relay is shutting down"));
