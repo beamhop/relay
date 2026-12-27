@@ -23,7 +23,7 @@ export interface Session {
 }
 export type UserStatus = "active" | "banned" | "muted";
 export interface User {
-  pubkey: string; status: UserStatus; allowed: boolean; denied: boolean; role: Role | null; notes: string; tags: string[];
+  pubkey: string; mcp?: boolean; status: UserStatus; allowed: boolean; denied: boolean; role: Role | null; notes: string; tags: string[];
   rateLimit: { eventsPerMinute?: number | null; reqPerMinute?: number | null } | null;
   blossomQuota: number | null; nip05Name: string | null; invitedBy: string | null; banReason: string | null; allowReason?: string | null;
   firstSeenAt: number; lastSeenAt: number; eventCount: number; profile?: Profile;
@@ -103,6 +103,8 @@ export interface StorageView {
   move: { running: boolean; done: number; total: number; bytes: number; failed: number; error: string | null };
 }
 export interface ServerView {
+  /** this server's own address, whatever the panel says */
+  url: string; events: number; beforeRestore: boolean;
   values: Record<string, any>; metricsTokenSet: boolean;
   /** keys set in the panel, such as "publicUrl" or "blossom.enabled"; the others come from the configuration */
   changed: string[];
@@ -110,3 +112,17 @@ export interface ServerView {
   fixed: { host: string; port: number; dataDir: string; workers: number; queryThreads: number; dbMaxGib: number; shutdownTimeoutMs: number; owners: string[] };
 }
 export interface LogLine { at: number; level: "debug" | "info" | "warn" | "error"; text: string }
+
+/** something that uses the relay for an admin, through MCP */
+export interface Agent {
+  id: string; pubkey: string; name: string; kind: "oauth" | "key"; host: string; write: boolean; sensitive: boolean;
+  createdAt: number; lastUsedAt: number | null; lastIp: string | null; expiresAt: number | null;
+}
+export interface AgentsView { enabled: boolean; url: string; items: Agent[] }
+/** an app asking for access; `site` is only known if the app hosts its own description */
+export interface AgentRequest { name: string; host: string; local: boolean; site: string | null; enabled: boolean }
+export interface BackupJob {
+  id: string; running: boolean; done: number; total: number; size: number | null; error: string | null; url?: string | null;
+  /** uploaded files aren't in a backup */
+  left: { files: number; bytes: number; storage: "disk" | "s3" };
+}

@@ -35,6 +35,7 @@ libc = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 bech32 = "0.11"
 ring = "0.17"
+flate2 = "1"
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 ipnet = { version = "2", features = ["serde"] }
 socket2 = "0.6"

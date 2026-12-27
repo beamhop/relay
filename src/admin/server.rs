@@ -65,6 +65,7 @@ pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
         ("PUT", ["server", "geoip"]) => ("geoip", ""),
         ("PUT", ["plugins", n]) => ("plugin", *n),
         ("GET", ["server", "backup", n]) => ("backup", *n),
+        ("PUT", ["server", "restore", n]) => ("restore", *n),
         _ => return None,
     };
     Some(async {
@@ -87,26 +88,102 @@ pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
                 log(app, &me, "plugin.install", Some(name), json!({}));
                 Ok(json_reply(200, &json!({ "items": app.plugins.list() })))
             }
+            "restore" => {
+                owner(&me)?;
+                let (_, pass, address) = app.admin.restore.lock().take().filter(|t| crate::util::ct_eq(t.0.as_bytes(), name.as_bytes())).ok_or_else(|| missing("start the restore again"))?;
+                let mut body = body.ok_or_else(|| bad("no file"))?;
+                let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(8);
+                let a = app.clone();
+                let work = tokio::task::spawn_blocking(move || crate::backup::stage(&a.base, Upload(rx, Default::default()), Some(&pass), address));
+                loop {
+                    let x = match tokio::time::timeout(Duration::from_secs(60), body.frame()).await {
+                        Ok(None) => break,
+                        Ok(Some(Ok(f))) => f.into_data().map_or_else(|_| Ok(Default::default()), Ok),
+                        _ => Err(std::io::Error::other("the upload broke off")),
+                    };
+                    // it stops listening once it knows the file is no good
+                    if tx.send(x).await.is_err() {
+                        break;
+                    }
+                }
+                drop(tx);
+                let (h, notes) = work.await.map_err(|e| E(500, e.to_string(), None))?.map_err(|e| E(400, e, Some("restore_error")))?;
+                crate::log::info("backup", &format!("restoring \"{}\" with {} events, as asked by {}", h.name, h.events, crate::util::npub(&me.pk)));
+                let a = app.clone();
+                tokio::spawn(async move {
+                    // the answer goes out first
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    a.restart.notify_one();
+                });
+                Ok(json_reply(200, &json!({ "header": h, "notes": notes })))
+            }
             _ => {
                 owner(&me)?;
                 let ok = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
-                let f = app.base.data_dir.join(format!("backup-{name}.mdb"));
+                if app.admin.backup.lock().running {
+                    return Err(E(409, "the backup isn't ready yet".into(), Some("conflict")));
+                }
+                let f = backup_path(app, name);
                 let (body, n) = if ok { FileBody::open(&f, None, None).ok().flatten() } else { None }.ok_or_else(|| missing("this backup was already downloaded; make a new one"))?;
                 // the open file stays readable until the download ends
                 let _ = std::fs::remove_file(&f);
                 let mut resp = Resp::new(body);
                 resp.headers_mut().insert("content-type", "application/octet-stream".parse().unwrap());
-                Ok(with(resp, &[("content-length", &n.to_string()), ("content-disposition", &format!("attachment; filename=\"beamhop-{}.mdb\"", now()))]))
+                Ok(with(resp, &[("content-length", &n.to_string()), ("content-disposition", &format!("attachment; filename=\"{}\"", file_name(app)))]))
             }
         }
     }.await)
+}
+/// An upload, read from another thread.
+struct Upload(tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>, bytes::Bytes);
+impl std::io::Read for Upload {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.1.is_empty() {
+            match self.0.blocking_recv() {
+                Some(b) => self.1 = b?,
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.1.len());
+        out[..n].copy_from_slice(&self.1.split_to(n));
+        Ok(n)
+    }
+}
+#[derive(Default, Clone, Serialize)]
+pub struct Backup {
+    id: String,
+    running: bool,
+    /// bytes of the database read so far
+    done: u64,
+    total: u64,
+    size: Option<u64>,
+    error: Option<String>,
+}
+fn backup_path(app: &App, id: &str) -> PathBuf {
+    app.base.data_dir.join(format!("backup-{id}.beamhop"))
+}
+fn file_name(app: &App) -> String {
+    let url = app.cfg().url();
+    let host: String = url.split("://").nth(1).unwrap_or("").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
+    format!("{host}-{}.beamhop", now())
+}
+fn job(app: &App) -> Value {
+    let j = app.admin.backup.lock().clone();
+    let mut v = serde_json::to_value(&j).unwrap();
+    if j.size.is_some() {
+        // gone once it was fetched
+        v["url"] = if backup_path(app, &j.id).exists() { format!("{}/admin/api/server/backup/{}", app.cfg().url(), j.id).into() } else { Value::Null };
+    }
+    let (files, bytes) = app.blossom.totals();
+    v["left"] = json!({ "files": files, "bytes": bytes, "storage": if matches!(crate::blossom::place::main(app), Storage::S3(_)) { "s3" } else { "disk" } });
+    v
 }
 /// Removes uploads and backups nobody finished or fetched.
 pub fn sweep(app: &App, older_than: Duration) {
     for f in std::fs::read_dir(&app.base.data_dir).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().into_owned();
         let old = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= older_than));
-        if old && (n.starts_with("upload-") || (n.starts_with("backup-") && n.ends_with(".mdb"))) {
+        if old && (n.starts_with("upload-") || n.starts_with("backup-")) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -185,22 +262,59 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
             log(app, me, "server.run", None, json!({ "task": task }));
             Ok(out)
         }
+        ("GET", ["server", "backup"]) => Ok(job(app)),
         ("POST", ["server", "backup"]) => {
             auth::fresh(app, me, v).await?;
-            sweep(app, Duration::ZERO);
-            let need = app.store.size_bytes();
-            if server::free_space(&app.base.data_dir).is_some_and(|f| f < need + (64 << 20)) {
-                return Err(E(507, "there isn't enough free disk space for a copy of the database".into(), Some("no_space")));
+            let pass = v["passphrase"].as_str().filter(|p| !p.is_empty()).map(String::from);
+            if pass.as_ref().is_some_and(|p| p.chars().count() < 8) {
+                return Err(bad("a passphrase needs at least 8 characters"));
             }
             let id = hex(&random::<8>());
-            let (store, f) = (app.store.clone(), app.base.data_dir.join(format!("backup-{id}.mdb")));
-            let made = tokio::task::spawn_blocking(move || {
-                store.env.copy_to_path(&f, heed::CompactionOption::Enabled).map_err(|e| e.to_string())?;
-                std::fs::metadata(&f).map(|m| m.len()).map_err(|e| e.to_string())
+            {
+                let mut j = app.admin.backup.lock();
+                if j.running {
+                    return Err(E(409, "a backup is already being made".into(), Some("conflict")));
+                }
+                sweep(app, Duration::ZERO);
+                *j = Backup { id: id.clone(), running: true, total: app.store.size_bytes(), ..Default::default() };
+            }
+            log(app, me, "server.backup", None, json!({ "encrypted": pass.is_some() }));
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || {
+                let f = backup_path(&a, &id);
+                let r = crate::backup::write_file(&a, &f, pass.as_deref(), |n| a.admin.backup.lock().done = n);
+                let mut j = a.admin.backup.lock();
+                j.running = false;
+                match r {
+                    Ok(n) => j.size = Some(n),
+                    Err(e) => {
+                        crate::log::error("backup", &e);
+                        j.error = Some(e);
+                    }
+                }
             });
-            let size = made.await.map_err(|e| E(500, e.to_string(), None))??;
-            log(app, me, "server.backup", None, json!({ "bytes": size }));
-            Ok(json!({ "id": id, "size": size, "url": format!("{}/admin/api/server/backup/{id}", app.cfg().url()) }))
+            Ok(job(app))
+        }
+        // the choices first, then the file, which is sent to the address this returns
+        ("POST", ["server", "restore"]) => {
+            if me.agent.is_some() {
+                return Err(forbidden("restoring works in the panel only", "forbidden"));
+            }
+            auth::fresh(app, me, v).await?;
+            let address = match v["address"].as_str() {
+                Some("keep") => crate::backup::Address::Keep,
+                Some("here") => crate::backup::Address::Here,
+                _ => return Err(bad("address must be keep or here")),
+            };
+            let id = hex(&random::<16>());
+            *app.admin.restore.lock() = Some((id.clone(), v["passphrase"].as_str().unwrap_or("").into(), address));
+            Ok(json!({ "id": id }))
+        }
+        ("DELETE", ["server", "restore"]) => {
+            let p = app.base.data_dir.join("before-restore");
+            tokio::task::block_in_place(|| std::fs::remove_dir_all(&p)).map_err(|_| missing("there is no data from before a restore"))?;
+            log(app, me, "server.restore.forget", None, json!({}));
+            Ok(server::view(app))
         }
         _ => Err(api::no_route()),
     }

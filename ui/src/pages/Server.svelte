@@ -1,14 +1,14 @@
 <script lang="ts">
+  import Backup from "../components/Backup.svelte";
   import Failed from "../components/Failed.svelte";
   import Loading from "../components/Loading.svelte";
   import ServerForm from "../components/ServerForm.svelte";
   import User from "../components/User.svelte";
-  import { API, del, get, items, post, upload } from "../lib/api";
+  import { del, get, items, post, upload } from "../lib/api";
   import type { Field } from "../lib/fields";
-  import { bytes, date, dateTime, plural } from "../lib/format";
-  import { session } from "../lib/session.svelte";
+  import { date, dateTime, plural } from "../lib/format";
   import type { LogLine, ServerView } from "../lib/types";
-  import { Action, ask, query, withReauth } from "../lib/ui.svelte";
+  import { Action, ask, query } from "../lib/ui.svelte";
 
   const server = query(["server"], () => get<ServerView>("/server"));
   const lines = query(["log"], () => items<LogLine>("/server/log"), () => 10_000);
@@ -45,10 +45,6 @@
     if (r) server.data = r.value;
   }
   const run = (task: string, done: (r: { deleted?: number }) => string) => act.run(() => post<{ deleted?: number }>("/server/run", { task }), { done, keys: ["system"] });
-  async function backup() {
-    const r = await act.run(() => withReauth(!!session.me?.hasPassword, (currentPassword) => post<{ id: string; size: number }>("/server/backup", { currentPassword })), { done: (r) => (r ? `Backup of ${bytes(r.size)} ready` : undefined) });
-    if (r?.value) location.href = `${API}/server/backup/${r.value.id}`;
-  }
 </script>
 
 <div class="page loose">
@@ -66,11 +62,12 @@
         <li class="item row wrap"><div class="grow"><p>Location database</p><p class="hint">{s.geoip.enabled ? `${s.geoip.type}, from ${date(s.geoip.built)}${s.geoip.uploaded ? "" : ", set in the configuration"}.` : "None, so countries aren’t shown."} Upload a GeoLite2 or DB-IP city file (.mmdb).</p></div>
           {#if s.geoip.uploaded}<button type="button" class="btn sm danger" disabled={act.busy} onclick={dropGeoip}>Remove</button>{/if}
           <button type="button" class="btn sm" disabled={act.busy} onclick={() => file.click()}>Upload…</button><input type="file" accept=".mmdb" hidden aria-label="Location database" bind:this={file} onchange={() => geoip(file.files?.[0])} /></li>
-        <li class="item row wrap"><div class="grow"><p>Backup</p><p class="hint">Downloads a copy of the database: events, users and settings, including secrets such as storage keys. Uploaded files aren’t part of it. To restore, stop the relay and put it in the data folder as <code>db/data.mdb</code>.</p></div><button type="button" class="btn sm" disabled={act.busy} onclick={backup}>Download</button></li>
         <li class="item row wrap"><div class="grow"><p>Retention rules</p><p class="hint">Applied regularly by themselves.</p></div><button type="button" class="btn sm" disabled={act.busy} onclick={() => run("retention", (r) => `${plural(r.deleted ?? 0, "event")} deleted`)}>Apply now</button></li>
         <li class="item row wrap"><div class="grow"><p>Search index</p><p class="hint">Rebuild it if search misses events. Results are incomplete until it’s done.</p></div><button type="button" class="btn sm" disabled={act.busy} onclick={() => run("search", () => "Rebuilding the search index")}>Rebuild</button></li>
       </ul>
     </section>
+
+    <Backup server={s} onchange={(v) => (server.data = v)} />
 
     <section class="stack">
       <h2>Log</h2>

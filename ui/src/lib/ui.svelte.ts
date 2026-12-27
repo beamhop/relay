@@ -1,5 +1,5 @@
 /** Toasts, confirmations, API actions and data loading. */
-import { ApiError } from "./api";
+import { ApiError, post } from "./api";
 
 // ---------------------------------------------------------------- toasts
 export interface Toast { id: number; tone: "ok" | "info" | "warn" | "bad"; title: string; text?: string; action?: { label: string; run: () => void }; key?: string; onclose?: () => void }
@@ -187,7 +187,14 @@ export async function withReauth<T>(hasPassword: boolean, fn: (currentPassword?:
     return await fn();
   } catch (e) {
     if (!(e instanceof ApiError && e.code === "reauth_required")) throw e;
-    if (!hasPassword) throw new Error("This needs a recent sign-in. Sign out, sign in again and repeat it.");
+    if (!hasPassword) {
+      // the sign-in page leads back here
+      if (await ask({ title: "Sign in again", text: "This change needs a recent sign-in. You’ll come back to this page and can repeat it.", confirm: "Sign in again" })) {
+        await post("/auth/logout").catch(() => {});
+        location.reload();
+      }
+      return undefined;
+    }
   }
   const a = await ask({ title: "Confirm it’s you", text: "This change needs your password because you signed in a while ago.", confirm: "Continue", input: { label: "Current password", type: "password", required: true } });
   return a ? fn(a.input) : undefined;

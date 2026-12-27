@@ -24,12 +24,17 @@ const HELP: &str = "beamhop - Nostr relay, Blossom media server and admin panel
   beamhop server reset                  undo the server settings made in the admin panel
   beamhop export [--filter '<json>']    write events as JSON lines to stdout
   beamhop import [--skip-policies]      read events as JSON lines from stdin
+  beamhop backup <file|-> [--encrypt]   save everything but the uploaded files; the server may keep running
+  beamhop restore <file|-> [--address keep|here]
+                                        continue from a backup on this server, which must be stopped. keep: the relay
+                                        keeps its address (default), here: it takes the one configured on this server
   beamhop compact <folder>              write a compacted copy of the database
   beamhop --version | --help
 
 Options: -c/--config <file>  -p/--port <n>  --host <addr>  --public-url <url>  --data-dir <folder>
          --owner <npub|hex> (repeatable)  --plugins-dir <folder>  --trust-proxy  --log-level <level>
 
+The passphrase of a backup is read from BEAMHOP_PASSPHRASE, or asked for.
 Stop the server before commands that change its database, or use the admin panel.
 ";
 
@@ -64,11 +69,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--log-level" => a.flags.push(("logLevel".into(), val()?)),
             "--trust-proxy" => a.flags.push(("trustProxy".into(), "true".into())),
             "--owner" => owners.push(val()?),
-            "--role" | "--reason" | "--filter" => {
+            "--role" | "--reason" | "--filter" | "--address" => {
                 let v = val()?;
                 a.options.push((name, v));
             }
-            "--force" | "--skip-policies" => a.options.push((name, String::new())),
+            "--force" | "--skip-policies" | "--encrypt" => a.options.push((name, String::new())),
             "-h" | "--help" => a.words = vec!["help".into()],
             "-V" | "--version" => a.words = vec!["version".into()],
             _ => return Err(format!("unknown option {name}")),
@@ -130,6 +135,28 @@ fn run() -> Result<(), String> {
     let _in = rt.enter();
     match words[..] {
         [] | ["start"] => return rt.block_on(start(cfg)),
+        ["restore", from] => {
+            let _lock = crate::backup::lock(&cfg).map_err(|e| format!("{e}; stop it first, or restore on the Server page"))?;
+            let address = match opt("--address").as_deref() {
+                None | Some("keep") => crate::backup::Address::Keep,
+                Some("here") => crate::backup::Address::Here,
+                _ => return Err("--address must be keep or here".into()),
+            };
+            let open = || -> Result<Box<dyn std::io::Read>, String> {
+                if from == "-" { Ok(Box::new(std::io::stdin())) } else { Ok(Box::new(std::fs::File::open(from).map_err(|e| format!("{from}: {e}"))?)) }
+            };
+            let mut pass = std::env::var("BEAMHOP_PASSPHRASE").ok();
+            let mut r = crate::backup::stage(&cfg, open()?, pass.as_deref(), address.clone());
+            if from != "-" && pass.is_none() && r.as_ref().is_err_and(|e| e.contains("needs its passphrase")) {
+                pass = Some(ask("Passphrase: ")?);
+                r = crate::backup::stage(&cfg, open()?, pass.as_deref(), address);
+            }
+            let (h, notes) = r?;
+            crate::backup::finish(&cfg)?;
+            println!("restored \"{}\" with {} events; start the server to go on", h.name, h.events);
+            notes.iter().for_each(|n| println!("- {n}"));
+            return Ok(());
+        }
         _ => {}
     }
     let (app, writer) = App::open(cfg, rt.handle().clone())?;
@@ -213,6 +240,23 @@ fn run() -> Result<(), String> {
                 let r = import(&app, std::io::stdin().lines().map_while(Result::ok), opt("--skip-policies").is_some());
                 eprintln!("imported {}, already stored {}, refused {} in {:.1} s", r.0, r.1, r.2, t.elapsed().as_secs_f64());
             }
+            ["backup", to] => {
+                crate::backup::same_config(&app)?;
+                let pass = match std::env::var("BEAMHOP_PASSPHRASE").ok().filter(|p| !p.is_empty()) {
+                    None if opt("--encrypt").is_some() => Some(ask("Passphrase: ")?),
+                    p => p,
+                };
+                if to == "-" {
+                    crate::backup::write(&app, std::io::stdout().lock(), pass.as_deref(), |_| {}).map(drop)?;
+                } else {
+                    let n = crate::backup::write_file(&app, std::path::Path::new(to), pass.as_deref(), |_| {})?;
+                    println!("wrote {to} ({:.1} MB{})", n as f64 / 1e6, if pass.is_some() { ", encrypted" } else { ", not encrypted: it holds the relay's key and other secrets" });
+                }
+                let (files, _) = app.blossom.stored(&app.store);
+                if files > 0 {
+                    eprintln!("{} not part of it", if files == 1 { "1 uploaded file is".into() } else { format!("{files} uploaded files are") });
+                }
+            }
             ["compact", dir] => {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                 let to = PathBuf::from(dir).join("data.mdb");
@@ -273,12 +317,35 @@ pub fn import(app: &Arc<App>, lines: impl Iterator<Item = String>, bypass: bool)
     (counts[0].load(Relaxed), counts[1].load(Relaxed), counts[2].load(Relaxed))
 }
 
+fn ask(what: &str) -> Result<String, String> {
+    eprint!("{what}");
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
+    let s = s.trim_end_matches(['\n', '\r']);
+    if s.is_empty() { Err("a passphrase is needed".into()) } else { Ok(s.into()) }
+}
+
+/// Replaces this process by a new one, so it works however the server was started.
+fn again() -> String {
+    use std::os::unix::process::CommandExt;
+    let p = std::env::current_exe().unwrap_or_default();
+    // Linux adds this when the program was updated meanwhile
+    let p = PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)"));
+    std::process::Command::new(p).args(std::env::args_os().skip(1)).exec().to_string()
+}
+
 async fn start(cfg: Config) -> Result<(), String> {
     raise_file_limit();
+    let _lock = crate::backup::lock(&cfg)?;
+    if crate::backup::finish(&cfg)? {
+        crate::log::info("backup", "restored; the data from before is in the before-restore folder");
+    }
+    crate::backup::clean(&cfg);
     let listener = crate::http::listen(&cfg.host, cfg.port)?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let budget = Duration::from_millis(cfg.shutdown_timeout_ms);
     let (app, writer) = App::open(cfg, tokio::runtime::Handle::current())?;
+    crate::backup::remember(&app);
     crate::jobs::start(&app);
     crate::admin::start(&app);
     crate::blossom::start(&app);
@@ -289,11 +356,12 @@ async fn start(cfg: Config) -> Result<(), String> {
     crate::log::info("server", &format!("beamhop {VERSION} listening on {addr} as {} ({} events, relay key {})", app.cfg().ws_url(), app.store.len(), &hex(&app.pubkey)[..8]));
     let server = tokio::spawn(crate::http::run(app.clone(), listener));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
-    crate::log::info("server", "shutting down");
+    let restart = tokio::select! {
+        _ = term.recv() => false,
+        _ = tokio::signal::ctrl_c() => false,
+        _ = app.restart.notified() => true,
+    };
+    crate::log::info("server", if restart { "restarting" } else { "shutting down" });
     let t = Instant::now();
     app.stopping.store(true, Relaxed);
     // finish what's in flight, then say goodbye
@@ -312,6 +380,12 @@ async fn start(cfg: Config) -> Result<(), String> {
     app.writer.stop();
     let _ = tokio::task::spawn_blocking(move || writer.join()).await;
     crate::log::info("server", "stopped");
+    if restart {
+        let e = again();
+        crate::log::error("server", &format!("could not restart by itself: {e}"));
+        // whatever watches over the server starts it again
+        std::process::exit(1);
+    }
     // connections still open would keep the runtime waiting
     std::process::exit(0)
 }

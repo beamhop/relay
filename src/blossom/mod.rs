@@ -404,6 +404,11 @@ impl Blossom {
         json!({ "count": s.count, "bytes": s.bytes, "byType": t, "pending": s.pending })
     }
     /// (blobs, bytes)
+    /// The same from the database, for commands.
+    pub fn stored(&self, s: &crate::store::Store) -> (u64, u64) {
+        let t: Stats = s.kv_get("bstat", "all").unwrap_or_default();
+        (t.count, t.bytes)
+    }
     pub fn totals(&self) -> (u64, u64) {
         let t = self.totals.lock();
         (t.count, t.bytes)

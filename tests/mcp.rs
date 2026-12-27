@@ -194,8 +194,12 @@ async fn what_agents_may_do() {
     assert!(call(&r, &some, "update_server_settings", json!({ "values": { "metricsToken": "0123456789abcdef" } })).await.unwrap_err().contains("sensitive"));
     assert!(call(&r, &some, "set_user_role", json!({ "pubkey": pk(&key(7)), "role": "owner" })).await.is_err());
     assert_eq!(call(&r, &all, "change_storage", to).await.unwrap()["main"]["path"], json!(up));
-    let b = call(&r, &all, "create_backup", json!({})).await.unwrap();
-    assert!(b["url"].as_str().unwrap().starts_with(&r.http("/admin/api/server/backup/")));
+    call(&r, &all, "create_backup", json!({})).await.unwrap();
+    let mut b = json!({ "running": true });
+    while b["running"] == true {
+        b = call(&r, &look, "get_backup", json!({})).await.unwrap();
+    }
+    assert!(b["url"].as_str().unwrap().starts_with(&r.http("/admin/api/server/backup/")), "{b}");
     // never more than the person
     let k = new_key(&r, &moderator, "write", true).await;
     let n = names(&tools(&r, &k).await);

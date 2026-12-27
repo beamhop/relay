@@ -77,12 +77,21 @@ const blobs = Array.from({ length: 70 }, (_, i) => {
   const sha256 = hex(`blob${i}`);
   return { sha256, size: 40_000 + int(type.startsWith("video") ? 60e6 : 4e6), type, owners: [pick(people).pubkey], createdAt: START - i * 7000 - int(5000), status: i % 11 === 2 ? "pending" : i % 16 === 5 ? "blocked" : "approved", moderatedBy: null, hasThumbnail: type.startsWith("image") || type.startsWith("video"), url: `${ORIGIN}/${sha256}` };
 });
+people[0].mcp = people[1].mcp = true;
+const agent = (name, kind, pubkey, write, sensitive, lastUsedAt) => ({ id: hex(name + kind).slice(0, 16), pubkey, name, kind, host: kind === "oauth" ? "claude.ai" : "", write, sensitive, createdAt: START - 86400 * 12, lastUsedAt, lastIp: lastUsedAt && "203.0.113.9", expiresAt: START + 86400 * 78 });
+let agents = [agent("Claude", "oauth", ME, true, false, START - 300), agent("Nightly report script", "key", ME, false, false, START - 86400), agent("Claude Code", "oauth", people[1].pubkey, true, true, null)];
 const store = { main: { kind: "s3", endpoint: "https://3f1c9e.r2.cloudflarestorage.com", region: "auto", bucket: "relay-media", accessKeyId: "a81be0c94f", secretSet: true, publicUrl: "https://media.example.com" }, old: { kind: "disk", path: "/var/lib/beamhop/blobs" }, move: { running: true, done: 21, total: 70, bytes: 48e6, failed: 0, error: null } };
 function storageView() {
   if (store.move.running && ++store.move.done >= store.move.total) { store.move.running = false; store.old = null; }
   return { enabled: true, url: "https://relay.example.com", ...store, configured: { kind: "disk", path: "/var/lib/beamhop/blobs" }, files: blobs.length, bytes: blobs.reduce((n, b) => n + b.size, 0), freeBytes: store.main.kind === "disk" ? 61e9 : null, defaultPath: "/var/lib/beamhop/blobs" };
 }
+let bk = { id: "", running: false, done: 0, total: 0, size: null, error: null };
+function backup() {
+  if (bk.running && (bk.done += 13e6) >= bk.total) Object.assign(bk, { running: false, size: 21e6, url: "https://relay.example.com/admin/api/server/backup/00" });
+  return { ...bk, left: { files: 70, bytes: 310e6, storage: "disk" } };
+}
 const server = {
+  url: "https://relay.example.com", events: 420, beforeRestore: true,
   values: { publicUrl: "https://relay.example.com", trustProxy: true, proxyIpHeader: "x-forwarded-for", trustedProxies: ["10.0.0.0/8"], prometheus: true, metricsRetentionDays: 90, pushSubject: "", logLevel: "info", logFormat: "text",
     blossom: { enabled: true, uploadsPerMinutePerIp: 60, uploadsPerMinutePerPubkey: 30, maxConcurrentUploads: 64, maxConcurrentUploadsPerIp: 8 } },
   metricsTokenSet: true, changed: ["publicUrl", "trustProxy"], geoip: { enabled: true, uploaded: false, built: START - 86400 * 20, type: "GeoLite2-City" },
@@ -318,6 +327,12 @@ const routes = [
 
   ["GET", "/settings", () => ({ settings }), "settings.view"],
   ["PATCH", "/settings", ({ body }) => { for (const [k, v] of Object.entries(body)) { if (!settings[k]) throw new Fail(400, `unknown field \`${k}\``, "validation"); Object.assign(settings[k], v); } log("settings.update", null, body); return { settings }; }, "settings.edit"],
+  ["PUT", "/users/:pk/mcp", ({ p, body }) => { const u = find(people, (x) => x.pubkey === p.pk); u.mcp = body.enabled; if (!u.mcp) agents = agents.filter((a) => a.pubkey !== p.pk); return u; }, "admins.manage"],
+  ["GET", "/agents/request", () => ({ name: "Claude", host: "claude.ai", local: false, site: null, enabled: !!people[0].mcp })],
+  ["POST", "/agents/answer", () => ({ location: "/admin/agents" })],
+  ["POST", "/agents/keys", ({ body }) => { const a = agent(body.name, "key", ME, body.access === "write", body.sensitive, null); agents.unshift(a); return { key: `bhk_${a.id}_${hex(a.id)}`, item: a }; }],
+  ["GET", "/agents", ({ q }) => ({ enabled: !!people[0].mcp, url: "https://relay.example.com/mcp", items: agents.filter((a) => q.get("all") || a.pubkey === ME) })],
+  ["DELETE", "/agents/:id", ({ p }) => { agents = agents.filter((a) => a.id !== p.id); return { ok: true }; }],
   ["GET", "/storage", () => storageView(), "admins.manage"],
   ["POST", "/storage/test", () => ({ ok: true, ms: 48 }), "admins.manage"],
   ["PUT", "/storage", ({ body }) => { const { secretAccessKey, ...main } = body.storage; store.old = store.main; store.main = { ...main, ...(main.kind === "s3" && { secretSet: true }) }; store.move = { running: body.move, done: 0, total: blobs.length, bytes: 0, failed: 0, error: null }; return storageView(); }, "admins.manage"],
@@ -329,7 +344,11 @@ const routes = [
   ["DELETE", "/server/geoip", () => { server.geoip = { enabled: false, uploaded: false, built: null, type: null }; return server; }, "admins.manage"],
   ["GET", "/server/log", () => ({ items: [["warn", "[blossom] deleting 0f3a… failed, will retry: S3 503"], ["info", "[retention] deleted 1204 events"], ["info", "[server] listening on 0.0.0.0:8000"]].map(([level, text], i) => ({ at: (START - i * 500) * 1000, level, text })) }), "admins.manage"],
   ["POST", "/server/run", ({ body }) => (body.task === "retention" ? { deleted: 12 } : { ok: true }), "admins.manage"],
-  ["POST", "/server/backup", () => ({ id: "00", size: 52_000_000 }), "admins.manage"],
+  ["GET", "/server/backup", () => backup(), "admins.manage"],
+  ["POST", "/server/backup", () => { bk = { id: "00", running: true, done: 0, total: 52e6, size: null, error: null }; return backup(); }, "admins.manage"],
+  ["POST", "/server/restore", () => ({ id: "00" }), "admins.manage"],
+  ["PUT", "/server/restore/:id", () => ({ notes: ["70 uploaded files aren't in the backup. Copy everything in /srv/blobs on the old server to /var/lib/beamhop/blobs on this one; until then uploads can't be opened."] }), "admins.manage"],
+  ["DELETE", "/server/restore", () => { server.beforeRestore = false; return server; }, "admins.manage"],
   ["GET", "/server/backup/:id", () => ({ ndjson: "" }), "admins.manage"],
   ["PUT", "/plugins/:name", ({ p }) => { const x = plugins.find((y) => y.name === p.name); if (!x) plugins.push({ name: p.name, version: "1.0.0", description: "Just installed", enabled: false, status: "disabled", uploaded: true }); return { items: plugins }; }, "plugins.manage"],
   ["DELETE", "/plugins/:name", ({ p }) => { plugins.splice(plugins.findIndex((x) => x.name === p.name), 1); return { items: plugins }; }, "plugins.manage"],

@@ -4,19 +4,25 @@
   import Icon from "../components/Icon.svelte";
   import Loading from "../components/Loading.svelte";
   import User from "../components/User.svelte";
-  import { items } from "../lib/api";
+  import { items, put } from "../lib/api";
   import { ago } from "../lib/format";
-  import { parsePubkey } from "../lib/nostr";
+  import { nameOf, parsePubkey } from "../lib/nostr";
   import { roleName, ROLES, setRole } from "../lib/people";
   import { session } from "../lib/session.svelte";
   import type { Role, User as Admin } from "../lib/types";
-  import { Action, query } from "../lib/ui.svelte";
+  import { Action, ask, query } from "../lib/ui.svelte";
 
   const admins = query(["users"], () => items<Admin>("/admins"));
   const order = ROLES.map((r) => r.value);
   const list = $derived((admins.data ?? []).toSorted((a, b) => order.indexOf(a.role!) - order.indexOf(b.role!)));
   const manage = $derived(session.can("admins.manage"));
   const act = new Action();
+  async function agents(u: Admin, el: HTMLInputElement) {
+    const on = el.checked;
+    const ok = (on || (await ask({ title: `Turn agents off for ${nameOf(u.pubkey, u.profile)}?`, text: "Their connected agents and API keys stop working for good.", confirm: "Turn off", danger: true })))
+      && (await act.run(() => put(`/users/${u.pubkey}/mcp`, { enabled: on }), { done: on ? "Agents turned on" : "Agents turned off", keys: ["users", "agents"] }));
+    if (!ok) el.checked = !on;
+  }
   let adding = $state(false);
   let who = $state("");
   let role = $state<Role>("moderator");
@@ -39,8 +45,9 @@
     {:else}
       <ul class="list">
         {#each list as u (u.pubkey)}
-          <li class="item row">
+          <li class="item row wrap">
             <div class="grow"><User pubkey={u.pubkey} profile={u.profile} sub={u.pubkey === session.me?.pubkey ? "You" : `Last seen ${ago(u.lastSeenAt)}`} /></div>
+            {#if manage}<label class="row small dim agents" title="May connect AI agents that act with this person’s role"><input class="switch" type="checkbox" role="switch" aria-label="Agents for {nameOf(u.pubkey, u.profile)}" checked={!!u.mcp} disabled={act.busy} onchange={(e) => agents(u, e.currentTarget)} />Agents</label>{/if}
             {#if manage && u.pubkey !== session.me?.pubkey}
               <select class="select auto" aria-label="Role" disabled={act.busy} value={u.role} onchange={async (e) => { const el = e.currentTarget; if (!(await setRole(act, u, (el.value || null) as Role | null))) el.value = u.role!; }}>
                 {#each ROLES as r}<option value={r.value}>{r.label}</option>{/each}<option value="">Remove…</option>

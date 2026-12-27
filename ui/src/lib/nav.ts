@@ -22,7 +22,8 @@ export const NAV: NavItem[][] = [
   [
     { to: "/settings", label: "Settings", icon: "settings", perm: "settings.view", words: "access limits moderation retention word filters" },
     { to: "/storage", label: "Storage", icon: "storage", perm: "admins.manage", words: "blossom files s3 bucket r2 minio folder disk move" },
-    { to: "/server", label: "Server", icon: "system", perm: "admins.manage", words: "address url proxy metrics token log backup maintenance geoip location database" },
+    { to: "/server", label: "Server", icon: "system", perm: "admins.manage", words: "address url proxy metrics token log backup restore import move migrate maintenance geoip location database" },
+    { to: "/agents", label: "Agents", icon: "agents", words: "mcp ai claude assistant api key token oauth connect" },
     { to: "/plugins", label: "Plugins", icon: "plugins", perm: "plugins.view", words: "extensions wasm" },
     { to: "/audit", label: "Audit log", icon: "audit", perm: "audit.view", words: "history changes who" },
     { to: "/system", label: "System", icon: "info", perm: "dashboard.view", words: "version database memory nips" },
@@ -50,6 +51,8 @@ export const ROUTES: Route[] = [
   { path: "/settings/:section", title: "Settings", perm: "settings.view", load: () => import("../pages/Settings.svelte") },
   { path: "/storage", title: "Storage", perm: "admins.manage", load: () => import("../pages/Storage.svelte") },
   { path: "/server", title: "Server", perm: "admins.manage", load: () => import("../pages/Server.svelte") },
+  { path: "/agents", title: "Agents", load: () => import("../pages/Agents.svelte") },
+  { path: "/connect", title: "Connect an agent", load: () => import("../pages/Connect.svelte") },
   { path: "/audit", title: "Audit log", perm: "audit.view", load: () => import("../pages/Audit.svelte") },
   { path: "/account", title: "Account", load: () => import("../pages/Account.svelte") },
   { path: "/system", title: "System", perm: "dashboard.view", load: () => import("../pages/System.svelte") },

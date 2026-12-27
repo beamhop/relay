@@ -94,7 +94,8 @@ impl Relay {
     pub fn cli(&self, args: &[&str], stdin: &str) -> (bool, String) {
         use std::io::Write;
         let mut c = Command::new(env!("CARGO_BIN_EXE_beamhop")).args(args).env_clear().current_dir(&self.dir)
-            .env("BEAMHOP_DATA_DIR", self.dir.join("data")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            .env("BEAMHOP_DATA_DIR", self.dir.join("data")).env("BEAMHOP_PUBLIC_URL", self.http("")).env("BEAMHOP_OWNERS", pk(&self.owner))
+            .envs(self.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         let o = c.wait_with_output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))

@@ -143,6 +143,11 @@ impl Plugins {
             (x.file, x.uploaded) = (file, uploaded);
         }
     }
+    /// Every installed file by name.
+    pub fn files(&self) -> Vec<(String, PathBuf)> {
+        self.scan();
+        self.entries.lock().iter().map(|(n, e)| (n.clone(), e.file.clone())).collect()
+    }
     /// Installs a plugin or replaces it by another version, which then runs if the previous one did.
     pub async fn install(&self, app: &Arc<App>, name: &str, wasm: Vec<u8>) -> Result<(), String> {
         if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {

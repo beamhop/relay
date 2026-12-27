@@ -159,6 +159,19 @@ impl Overrides {
         merge(&mut n, patch);
         Overrides(n)
     }
+    pub fn has(&self, k: &str) -> bool {
+        self.0.contains_key(k)
+    }
+    pub fn set(&mut self, k: &str, v: Option<Value>) {
+        match v {
+            Some(v) => drop(self.0.insert(k.into(), v)),
+            None => drop(self.0.remove(k)),
+        }
+    }
+    /// Adds values that aren't set here.
+    pub fn beneath(&mut self, m: &Map<String, Value>) {
+        *self = Overrides(m.clone()).patched(&self.0);
+    }
     fn names(&self) -> Vec<String> {
         self.0.iter().flat_map(|(k, v)| match v.as_object() {
             Some(o) => o.keys().map(|x| format!("{k}.{x}")).collect(),
@@ -188,6 +201,7 @@ pub fn view(app: &App) -> Value {
                 "maxConcurrentUploads": c.blossom.max_concurrent_uploads, "maxConcurrentUploadsPerIp": c.blossom.max_concurrent_uploads_per_ip,
             },
         },
+        "url": b.url(), "events": app.store.len(), "beforeRestore": b.data_dir.join("before-restore").exists(),
         "metricsTokenSet": c.metrics_token.is_some(),
         "changed": Overrides::load(&app.store).names(),
         "geoip": { "enabled": app.geo.enabled(), "uploaded": geoip_path(b).exists(), "built": app.geo.built(), "type": app.geo.kind() },

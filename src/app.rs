@@ -92,6 +92,8 @@ pub struct App {
     ephemeral: Mutex<HashMap<Key32, u64>>,
     pub neg_items: AtomicUsize,
     pub stopping: AtomicBool,
+    /// asks for a restart of the whole process
+    pub restart: tokio::sync::Notify,
     pub rt: tokio::runtime::Handle,
 }
 
@@ -143,7 +145,7 @@ impl App {
             plugins: Plugins::new(&cfg, &store)?,
             geo: crate::geo::Geo::open(&cfg),
             hub: Hub::default(), rate: Default::default(), metrics: Metrics::new(), key, pubkey, notices: tokio::sync::broadcast::channel(256).0,
-            ephemeral: Default::default(), neg_items: 0.into(), stopping: false.into(), cfg: ArcSwap::from_pointee(cfg), base, store, writer, pool, rt,
+            ephemeral: Default::default(), neg_items: 0.into(), stopping: false.into(), restart: Default::default(), cfg: ArcSwap::from_pointee(cfg), base, store, writer, pool, rt,
         };
         Ok((Arc::new(app), handle))
     }

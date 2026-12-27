@@ -1,6 +1,7 @@
 //! beamhop: a Nostr relay, Blossom media server and admin panel in one process.
 pub mod admin;
 pub mod app;
+pub mod backup;
 pub mod blossom;
 pub mod cli;
 pub mod config;

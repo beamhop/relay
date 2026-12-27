@@ -12,6 +12,7 @@ admin panel in a single binary, built for speed and low memory use.
 | Relay | NIPs 1, 4, 5, 9, 11, 13, 17, 29, 40, 42, 45, 50, 56, 59, 62, 70, 77, 86, 98 |
 | Media | BUD-01, 02, 04, 06, 08, 11, 12 on local disk or S3; thumbnails, quotas, optional metadata stripping |
 | Admin | live dashboard, users and roles, reports, content, media, groups, invites, address rules, settings, audit log; sign in with a Nostr key, password + authenticator app, or passkey; installable, with push notifications |
+| Agents | everything in the panel through [MCP](#let-an-agent-manage-it) at `/mcp`, with OAuth or API keys |
 | Plugins | sandboxed [WebAssembly](plugins/README.md), with a spam filter included |
 
 ## Run it
@@ -74,6 +75,35 @@ panel wins over them; `beamhop server reset`, with the relay stopped, undoes the
 | `BEAMHOP_DB_MAX_GIB` | `dbMaxGib` | `1024`: largest size the database may reach |
 | `BEAMHOP_LOG_LEVEL`, `BEAMHOP_LOG_FORMAT` | `logLevel`, `logFormat` | `info`, `text` (or `json`) |
 
+## Let an agent manage it
+
+An owner turns agents on per admin, on the Admins page. Then add `https://relay.example.com/mcp` to Claude or another
+MCP client: it opens the panel, where you choose between read-only and full access, and whether it may do sensitive things such
+as changing roles or storage. For clients that can't open a sign-in page, create an API key on the Agents page:
+
+```sh
+claude mcp add --transport http relay https://relay.example.com/mcp                     # signs in with OAuth
+claude mcp add --transport http relay https://relay.example.com/mcp --header "Authorization: Bearer bhk_..."
+```
+
+An agent never can do more than the admin it acts for, and the audit log names it.
+
+## Move it to another server
+
+A backup is one file with the events, people, settings, groups, plugins and the relay's own key. Make and restore it on
+the Server page, or:
+
+```sh
+beamhop backup relay.beamhop --encrypt     # while the relay runs, with the configuration the server has
+beamhop restore relay.beamhop              # on the new server, before starting it; --address here to not keep the address
+```
+
+**Uploaded files are not part of it.** Files in an S3 bucket stay there and keep working. For files on disk, copy the
+folder shown on the Storage page (`blobs` in the data folder) to the new server yourself.
+
+What belongs to the machine isn't carried over: port, data folder, threads and proxy settings from the configuration.
+Stop the old relay before the new one takes over its name.
+
 ## Look after it
 
 ```sh
@@ -84,7 +114,7 @@ beamhop settings '{"limits":{"maxLimit":1000}}'
 beamhop export > events.jsonl
 beamhop import < events.jsonl
 beamhop server reset                       # server settings as configured again, with the relay stopped
-beamhop compact backup/                    # a compacted copy of the database; safe while the relay runs
+beamhop compact folder/                    # a compacted copy of the database; safe while the relay runs
 ```
 
 Stop the relay before commands that change its data, or use the panel.

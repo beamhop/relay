@@ -76,3 +76,18 @@ Uploads can move to another folder or bucket while the relay runs. New files go 
 stays as a fallback for reads. A background task then takes each file under its lock, copies it, checks the copy's hash
 and only then deletes the original, so stopping at any point loses nothing and the move continues after a restart. A
 switch waits for uploads that are just being stored, so no file ends up recorded but in neither place.
+
+## Agents (`admin/mcp.rs`, `admin/agents.rs`)
+
+`/mcp` speaks the stateless 2026-07-28 revision of the Model Context Protocol as well as the older ones that start with
+`initialize`. Each tool is a row in a table that names one of the panel's API routes, so there is one set of permission
+checks and one audit log. The relay is its own OAuth server: apps identify themselves with a metadata document or by
+registering, which returns their data signed instead of storing it. Tokens are kept as hashes. A refresh token that
+turns up a second time ends the connection.
+
+## Backups (`backup.rs`)
+
+LMDB writes a compacted snapshot into a pipe, from where it's compressed, encrypted if there's a passphrase
+(Argon2id, ChaCha20-Poly1305 in numbered pieces) and written out, so no second copy is needed. A restore is unpacked and
+checked next to the live data, which is swapped by renaming folders at the next start; the relay starts itself again for
+that.

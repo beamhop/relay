@@ -25,7 +25,7 @@
   let pw = $state("");
   let again = $state("");
   async function setPassword() {
-    if (pw.length < 8 || pw !== again) return;
+    if (pw.length < 10 || pw !== again) return;
     if (!(await act.run(() => post("/auth/password/set", { password: pw, currentPassword: current || undefined }), { done: me.hasPassword ? "Password changed" : "Password set" }))) return;
     [changing, current, pw, again] = [false, "", "", ""];
     void reload();
@@ -178,9 +178,9 @@
   <Dialog title={me.hasPassword ? "Change password" : "Set a password"} onclose={() => (changing = false)} onsubmit={setPassword}>
     <input class="sr" type="text" autocomplete="username" value={npub(me.pubkey)} readonly tabindex="-1" aria-hidden="true" />
     {#if me.hasPassword}<div class="field"><label for="cur">Current password</label><input id="cur" class="input" type="password" autocomplete="current-password" data-focus bind:value={current} /><p class="hint">Can be left empty if you signed in with your Nostr key in the last 10 minutes.</p></div>{/if}
-    <div class="field"><label for="pw">New password</label><input id="pw" class="input" type="password" autocomplete="new-password" data-focus={me.hasPassword ? undefined : true} aria-invalid={!!pw && pw.length < 8} bind:value={pw} /><p class="hint">At least 8 characters.</p></div>
+    <div class="field"><label for="pw">New password</label><input id="pw" class="input" type="password" autocomplete="new-password" data-focus={me.hasPassword ? undefined : true} aria-invalid={!!pw && pw.length < 10} bind:value={pw} /><p class="hint">At least 10 characters.</p></div>
     <div class="field"><label for="pw2">New password again</label><input id="pw2" class="input" type="password" autocomplete="new-password" aria-invalid={!!again && pw !== again} bind:value={again} />{#if again && pw !== again}<p class="hint bad">The passwords don’t match.</p>{/if}</div>
-    {#snippet actions()}<button class="btn main" disabled={pw.length < 8 || pw !== again || act.busy}>{me.hasPassword ? "Change password" : "Set password"}</button>{/snippet}
+    {#snippet actions()}<button class="btn main" disabled={pw.length < 10 || pw !== again || act.busy}>{me.hasPassword ? "Change password" : "Set password"}</button>{/snippet}
   </Dialog>
 {/if}
 {#if setup}

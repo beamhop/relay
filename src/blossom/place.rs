@@ -175,6 +175,10 @@ fn same(a: &Storage, b: &Storage) -> bool {
     }
 }
 
+/// Where new files go.
+pub fn main(app: &App) -> Storage {
+    app.blossom.places.load().main.what.clone()
+}
 pub fn view(app: &App) -> Value {
     let p = app.blossom.places.load();
     let (files, bytes) = app.blossom.totals();

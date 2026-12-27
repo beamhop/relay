@@ -1,8 +1,11 @@
 //! Running the relay from the panel: server settings, plugins, groups, bans, upkeep and backups.
 mod common;
+use base64::Engine;
 use beamhop::util::{hex, now};
 use common::*;
+use secp256k1::Keypair;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_settings() {
@@ -45,8 +48,8 @@ async fn server_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn upkeep_and_backup() {
-    let mut r = Relay::start().await;
+async fn upkeep() {
+    let r = Relay::start().await;
     let mut c = r.connect().await;
     for i in 0..5u64 {
         c.accept(&event(&key(1), 1, now() - i * 86400 * 3, &[], &format!("needle {i}"))).await;
@@ -59,20 +62,6 @@ async fn upkeep_and_backup() {
     assert_eq!(c.query(json!([{ "search": "needle" }])).await.len(), 2);
     let l = r.api(&r.owner, "GET", "/admin/api/server/log", Value::Null).await.json();
     assert!(l["items"].is_array());
-    // a backup is a working database, and can be fetched once
-    let b = r.api(&r.owner, "POST", "/admin/api/server/backup", json!({})).await.json();
-    let p = format!("/admin/api/server/backup/{}", b["id"].as_str().unwrap());
-    let d = r.api(&r.owner, "GET", &p, Value::Null).await;
-    assert_eq!((d.status, d.body.len() as u64), (200, b["size"].as_u64().unwrap()));
-    assert_eq!(r.api(&r.owner, "GET", &p, Value::Null).await.status, 404);
-    assert_eq!(r.api(&r.owner, "GET", "/admin/api/server/backup/..%2F..%2Fx", Value::Null).await.status, 404);
-    r.signal("-KILL");
-    std::fs::remove_dir_all(r.dir.join("data")).unwrap();
-    std::fs::create_dir_all(r.dir.join("data/db")).unwrap();
-    std::fs::write(r.dir.join("data/db/data.mdb"), &d.body).unwrap();
-    r.boot().await;
-    let mut c = r.connect().await;
-    assert_eq!(c.query(json!([{ "kinds": [1] }])).await.len(), 2);
     // not a location database
     let u = r.http("/admin/api/server/geoip");
     let g = r.request("PUT", "/admin/api/server/geoip", &[("Authorization", &nip98(&r.owner, &u, "PUT", b""))], b"junk").await;
@@ -144,4 +133,128 @@ async fn groups_and_bans() {
     assert_eq!(own("GET", "media/blocklist", Value::Null).await.json()["items"][0]["reason"], "malware");
     assert_eq!(own("POST", "media/blocklist", json!({ "sha256": "x" })).await.status, 400);
     assert_eq!(own("POST", "push/test", json!({})).await.status, 400);
+}
+
+async fn make_backup(r: &Relay, k: &Keypair, pass: &str) -> Vec<u8> {
+    let p = r.api(k, "POST", "/admin/api/server/backup", json!({ "passphrase": pass })).await;
+    assert_eq!(p.status, 200, "{}", p.text());
+    for _ in 0..200 {
+        let j = r.api(k, "GET", "/admin/api/server/backup", Value::Null).await.json();
+        if j["running"] == false {
+            let url = j["url"].as_str().unwrap_or_else(|| panic!("{j}")).to_string();
+            let path = &url[url.find("/admin").unwrap()..];
+            let d = r.request("GET", path, &[("Authorization", &nip98(k, &url, "GET", b""))], b"").await;
+            assert_eq!((d.status, d.body.len() as u64), (200, j["size"].as_u64().unwrap()));
+            assert!(d.header("content-disposition").unwrap().contains(".beamhop"));
+            // it's gone after that
+            assert_eq!(r.api(k, "GET", path, Value::Null).await.status, 404);
+            return d.body;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the backup took too long");
+}
+async fn restore(r: &Relay, data: &[u8], pass: &str, address: &str) -> Reply {
+    let id = r.api(&r.owner, "POST", "/admin/api/server/restore", json!({ "passphrase": pass, "address": address })).await.json();
+    let path = format!("/admin/api/server/restore/{}", id["id"].as_str().unwrap());
+    r.request("PUT", &path, &[("Authorization", &nip98(&r.owner, &r.http(&path), "PUT", b""))], data).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_to_another_server() {
+    // the old server: its owner and token are configured, everything else was done in the panel
+    let mut old = Relay::with(&[("BEAMHOP_METRICS_TOKEN", "from-the-old-server")]).await;
+    let (admin, author) = (key(1), key(2));
+    let mut c = old.connect().await;
+    for i in 0..50 {
+        c.accept(&note(&author, &format!("note {i}"))).await;
+    }
+    old.settings(json!({ "info": { "name": "Moving relay" } })).await;
+    old.api(&old.owner, "PUT", &format!("/admin/api/users/{}/role", pk(&admin)), json!({ "role": "admin" })).await;
+    old.api(&old.owner, "POST", "/admin/api/groups", json!({ "id": "club", "name": "Club" })).await;
+    old.request("PUT", "/admin/api/plugins/gate", &[("Authorization", &nip98(&old.owner, &old.http("/admin/api/plugins/gate"), "PUT", b""))], PLUGIN.as_bytes()).await;
+    let file = b"%PDF-1.4 a file".to_vec();
+    let h = hex(&beamhop::util::sha256(&file));
+    let exp = (now() + 600).to_string();
+    let a = base64::engine::general_purpose::STANDARD.encode(event(&author, 24242, now(), &[&["t", "upload"], &["expiration", &exp], &["x", &h]], "up").to_string());
+    let up = old.request("PUT", "/upload", &[("Authorization", &format!("Nostr {a}"))], &file).await;
+    assert_eq!(up.status, 201, "{:?}", up.header("x-reason"));
+    let own_key = old.request("GET", "/", &[("Accept", "application/nostr+json")], b"").await.json()["self"].clone();
+    assert_eq!(old.api(&admin, "POST", "/admin/api/server/backup", json!({})).await.status, 403);
+    assert_eq!(old.api(&old.owner, "POST", "/admin/api/server/backup", json!({ "passphrase": "short" })).await.status, 400);
+    let open = make_backup(&old, &old.owner, "").await;
+    let shut = make_backup(&old, &old.owner, "correct horse").await;
+    let secret = std::str::from_utf8(&open[..400]).unwrap_or("").to_string();
+    assert!(!secret.contains("secretKey") && open.starts_with(b"beamhop backup 1\n{"));
+    let boss = old.owner;
+
+    // a fresh one, with an owner of its own
+    let new = Relay::with(&[]).await;
+    new.connect().await.accept(&note(&key(9), "was here before")).await;
+    let owner = new.owner;
+    let mut cut = shut.clone();
+    cut.truncate(shut.len() - 100);
+    let mut bent = shut.clone();
+    let mid = bent.len() / 2;
+    bent[mid] ^= 1;
+    for (d, pass, why) in [(&b"junk that is long enough"[..], "", "isn't a beamhop backup"), (&shut, "", "passphrase"), (&shut, "wrong horse", "wrong passphrase"), (&cut, "correct horse", "incomplete"), (&bent, "correct horse", ""), (&open[..open.len() - 60], "", "incomplete")] {
+        let p = restore(&new, d, pass, "keep").await;
+        assert!(p.status == 400 && p.json()["error"].as_str().unwrap().contains(why), "{why}: {}", p.text());
+        assert!(!new.dir.join("data/restore").exists());
+    }
+    assert_eq!(new.connect().await.query(json!([{ "kinds": [1] }])).await.len(), 1);
+    let mut watching = new.connect().await;
+    let p = restore(&new, &shut, "correct horse", "here").await;
+    assert_eq!(p.status, 200, "{}", p.text());
+    let notes = p.json()["notes"].to_string();
+    assert!(notes.contains("1 uploaded file isn't in the backup") && notes.contains("now goes by"), "{notes}");
+    // it restarts by itself
+    while watching.next().await.is_some() {}
+    for _ in 0..200 {
+        if let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", new.port)).await {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(b"").await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut c = new.connect().await;
+    assert_eq!(c.query(json!([{ "kinds": [1], "limit": 100 }])).await.len(), 50);
+    let i = new.request("GET", "/", &[("Accept", "application/nostr+json")], b"").await.json();
+    assert_eq!((&i["name"], &i["self"]), (&json!("Moving relay"), &own_key));
+    // both owners, the admin, the group, the plugin and the configured token came along
+    for k in [&owner, &boss] {
+        assert_eq!(new.api(k, "GET", "/admin/api/server", Value::Null).await.status, 200);
+    }
+    assert_eq!(new.api(&admin, "GET", "/admin/api/settings", Value::Null).await.status, 200);
+    assert_eq!(new.api(&owner, "GET", "/admin/api/groups/club", Value::Null).await.json()["name"], "Club");
+    assert_eq!(new.api(&owner, "GET", "/admin/api/plugins", Value::Null).await.json()["items"][0]["name"], "gate");
+    assert_eq!(new.request("GET", "/metrics", &[("Authorization", "Bearer from-the-old-server")], b"").await.status, 200);
+    // the file is there as soon as the folder was copied
+    assert_eq!(new.get(&format!("/{h}")).await.status, 404);
+    assert!(std::process::Command::new("cp").arg("-r").arg(old.dir.join("data/blobs")).arg(new.dir.join("data/")).status().unwrap().success());
+    assert_eq!(new.get(&format!("/{h}")).await.body, file);
+    // the data from before can be thrown away
+    assert!(new.dir.join("data/before-restore/db/data.mdb").exists() && !new.dir.join("data/restore").exists());
+    assert_eq!(new.api(&owner, "GET", "/admin/api/server", Value::Null).await.json()["beforeRestore"], true);
+    assert_eq!(new.api(&owner, "DELETE", "/admin/api/server/restore", json!({})).await.json()["beforeRestore"], false);
+
+    // on the command line, also while the old one runs; here the address moves along
+    let to = old.dir.join("x.beamhop");
+    let (ok, out) = old.cli(&["backup", to.to_str().unwrap()], "");
+    assert!(ok && out.contains("not encrypted") && out.contains("1 uploaded file is not part of it"), "{out}");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_beamhop")).args(["backup", "y"]).env_clear().env("BEAMHOP_DATA_DIR", old.dir.join("data")).current_dir(&old.dir).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("another configuration") && !old.dir.join("y").exists());
+    let mut third = Relay::with(&[]).await;
+    let (ok, out) = third.cli(&["restore", to.to_str().unwrap()], "");
+    assert!(!ok && out.contains("already using"), "{out}");
+    third.signal("-TERM");
+    let (ok, out) = third.cli(&["restore", to.to_str().unwrap()], "");
+    assert!(ok && out.contains("with 5") && out.contains(&format!("goes by {}", old.http(""))), "{out}");
+    third.boot().await;
+    assert_eq!(third.connect().await.query(json!([{ "kinds": [1], "limit": 100 }])).await.len(), 50);
+    let url = old.http("/admin/api/server");
+    let v = third.request("GET", "/admin/api/server", &[("Authorization", &nip98(&boss, &url, "GET", b""))], b"").await.json();
+    assert_eq!(v["values"]["publicUrl"], json!(old.http("")));
+    old.signal("-TERM");
 }
