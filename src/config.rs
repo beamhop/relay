@@ -54,7 +54,7 @@ pub struct BlossomConfig {
     /// lets mirroring reach this machine and private networks, on any port
     pub mirror_allow_private: bool,
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct S3Config {
     pub endpoint: String,
@@ -64,6 +64,20 @@ pub struct S3Config {
     pub secret_access_key: String,
     /// public base URL to redirect downloads to
     pub public_url: Option<String>,
+}
+impl S3Config {
+    pub fn check(&self) -> Result<(), String> {
+        if [&self.endpoint, &self.bucket, &self.access_key_id, &self.secret_access_key].iter().any(|v| v.trim().is_empty()) {
+            return Err("S3 storage needs an endpoint, bucket, access key id and secret access key".into());
+        }
+        if self.bucket.contains(['/', '?', '#', ' ']) {
+            return Err("the bucket is just a name, without slashes".into());
+        }
+        if self.public_url.as_ref().is_some_and(|u| !u.is_empty() && !u.starts_with("https://") && !u.starts_with("http://")) {
+            return Err("the public address must start with https://".into());
+        }
+        Ok(())
+    }
 }
 impl Default for BlossomConfig {
     fn default() -> Self {
@@ -111,6 +125,16 @@ fn set(v: &mut serde_json::Value, path: &str, val: serde_json::Value) {
         at = at.as_object_mut().unwrap().entry(p).or_insert(serde_json::Value::Null);
     }
     *at = val;
+}
+
+/// `wss://host/` → `https://host`
+pub fn clean_url(u: &str) -> Result<String, String> {
+    let u = u.trim().trim_end_matches('/').replace("wss://", "https://").replace("ws://", "http://");
+    let host = u.strip_prefix("https://").or(u.strip_prefix("http://")).unwrap_or("");
+    if host.is_empty() || host.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '?' | '#' | '@')) {
+        return Err("publicUrl must be an address starting with http:// or https://".into());
+    }
+    Ok(u)
 }
 
 impl Config {
@@ -173,15 +197,10 @@ impl Config {
         }
         c.owner_keys()?;
         if let Some(u) = &mut c.public_url {
-            *u = u.trim_end_matches('/').replace("wss://", "https://").replace("ws://", "http://");
-            if !(u.starts_with("http://") || u.starts_with("https://")) {
-                return Err("publicUrl must start with http:// or https://".into());
-            }
+            *u = clean_url(u)?;
         }
         if let Some(s3) = &c.blossom.s3 {
-            if s3.endpoint.is_empty() || s3.bucket.is_empty() || s3.access_key_id.is_empty() || s3.secret_access_key.is_empty() {
-                return Err("S3 storage needs an endpoint, bucket, access key id and secret access key".into());
-            }
+            s3.check()?;
         }
         Ok(c)
     }

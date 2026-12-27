@@ -17,6 +17,9 @@ pub async fn handle(app: &Arc<App>, r: &mut Req, path: &str) -> R<Resp> {
     if path == "events/import" && r.method == Method::POST {
         return import(app, r).await;
     }
+    if let Some(x) = server::files(app, r, path).await {
+        return x;
+    }
     let body = r.read(4 << 20).await.map_err(|_| E(413, "the body is too large".into(), Some("validation")))?;
     let v: Value = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).map_err(|_| bad("the body must be JSON"))? };
     let public = path.starts_with("auth/") && !matches!(path, "auth/me");
@@ -41,7 +44,7 @@ pub async fn handle(app: &Arc<App>, r: &mut Req, path: &str) -> R<Resp> {
         ("GET", ["events", "export"]) => return export(app, &me, r),
         ("GET", ["media", sha, "raw"]) => {
             me.need("media.view")?;
-            let b = app.blossom.as_ref().ok_or_else(|| missing("media is disabled"))?;
+            let b = &app.blossom;
             return Ok(b.raw(app, sha, r).await);
         }
         _ => {}
@@ -53,6 +56,8 @@ pub async fn handle(app: &Arc<App>, r: &mut Req, path: &str) -> R<Resp> {
         "media" => media(app, &me, r, m, &p, &v).await?,
         "push" => push::handle(app, &me, m, &p, &v).await?,
         "plugins" => plugins(app, &me, m, &p, &v).await?,
+        "storage" => server::storage(app, &me, m, &p, &v).await?,
+        "server" => server::handle(app, &me, m, &p, &v).await?,
         "metrics" => metrics(app, &me, r, m, &p).await?,
         _ => misc(app, &me, r, m, &p, &v).await?,
     };
@@ -123,7 +128,7 @@ async fn delete_user(app: &Arc<App>, me: &Me, pk: &Key32) -> R {
     }).await?;
     let disconnected = app.hub.disconnect("blocked: account removed", |c| c.authed.read().contains(pk));
     let events = delete_events_of(app, pk).await;
-    let media = if let Some(b) = &app.blossom { b.remove_owner(app, pk).await? } else { 0 };
+    let media = app.blossom.remove_owner(app, pk).await?;
     Ok(json!({ "deletedEvents": events, "deletedMedia": media, "disconnected": disconnected }))
 }
 
@@ -275,7 +280,7 @@ async fn users(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value)
                     let kinds = app.store.author_kinds(&pk)?;
                     let end = Instant::now() + Duration::from_secs(2);
                     let n = |f: Filter| app.store.count(&[f], None, end).ok().flatten().unwrap_or(0);
-                    let (blobs, bytes) = app.blossom.as_ref().map_or((0, 0), |b| b.usage(app, &pk));
+                    let (blobs, bytes) = app.blossom.usage(app, &pk);
                     u["npub"] = npub(&pk).into();
                     u["stats"] = json!({
                         "eventCount": kinds.iter().map(|k| k.1).sum::<u64>(), "kinds": kinds.iter().map(|k| json!({ "kind": k.0, "count": k.1 })).collect::<Vec<_>>(),
@@ -304,7 +309,7 @@ async fn users(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value)
                     if md { me.need("media.moderate")? }
                     let gone = ban(app, &pk, text(v, "reason", 1000)?.filter(|r| !r.is_empty())).await?;
                     let events = if ev { delete_events_of(app, &pk).await } else { 0 };
-                    let media = if let (true, Some(b)) = (md, &app.blossom) { b.remove_owner(app, &pk).await? } else { 0 };
+                    let media = if md { app.blossom.remove_owner(app, &pk).await? } else { 0 };
                     log(app, me, "user.ban", Some(&id), json!({ "reason": v["reason"], "disconnected": gone, "deletedEvents": events, "deletedMedia": media }));
                     Ok(one_user(app, &pk))
                 }
@@ -518,6 +523,14 @@ async fn events(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value
             b.truncate(page(r, 200, 1000).0);
             Ok(json!({ "items": b }))
         }
+        ("POST", ["events", "bans"]) => {
+            me.need("content.delete")?;
+            let id = event_id(v["id"].as_str().unwrap_or("").trim())?;
+            let reason = text(v, "reason", 500)?.unwrap_or_default();
+            ban_event(app, me, &id, &reason).await?;
+            log(app, me, "event.ban", Some(&hex(&id)), json!({ "reason": reason }));
+            Ok(json!({ "ok": true }))
+        }
         ("DELETE", ["events", "bans", id]) => {
             me.need("content.delete")?;
             if !lift_ban(app, me, &event_id(id)?).await? {
@@ -703,7 +716,7 @@ fn may_moderate_blob(app: &App, me: &Me, blob: &Value) -> R<()> {
     Ok(())
 }
 async fn media(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) -> R {
-    let b = app.blossom.as_ref().ok_or_else(|| missing("media is disabled"))?;
+    let b = &app.blossom;
     me.need(if m == "GET" { "media.view" } else { "media.moderate" })?;
     let blob = |sha: &str| b.get(app, sha).ok_or_else(|| missing("no such file"));
     match (m, p) {
@@ -717,6 +730,17 @@ async fn media(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value)
         }
         ("GET", ["media", "stats"]) => Ok(tokio::task::block_in_place(|| b.stats(app))),
         ("GET", ["media", "blocklist"]) => Ok(json!({ "items": b.blocklist(app) })),
+        ("POST", ["media", "blocklist"]) => {
+            let sha = v["sha256"].as_str().unwrap_or("").trim().to_lowercase();
+            event_id(&sha).map_err(|_| bad("not a SHA-256 hash"))?;
+            if let Some(x) = b.get(app, &sha) {
+                may_moderate_blob(app, me, &x)?;
+            }
+            let reason = text(v, "reason", 500)?.unwrap_or_default();
+            b.block(app, &sha, &reason, &me.hex()).await?;
+            log(app, me, "media.block", Some(&sha), json!({ "reason": reason }));
+            Ok(json!({ "ok": true }))
+        }
         ("DELETE", ["media", "blocklist", sha]) => {
             if !b.unblock(app, sha).await? {
                 return Err(missing("this file isn't blocked"));
@@ -780,6 +804,11 @@ async fn plugins(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> R {
             log(app, me, &format!("plugin.{what}"), Some(name), json!({}));
             Ok(json!({ "items": app.plugins.list() }))
         }
+        ("DELETE", ["plugins", name]) => {
+            app.plugins.uninstall(app, name).await.map_err(|e| E(400, e, Some("plugin_error")))?;
+            log(app, me, "plugin.remove", Some(name), json!({}));
+            Ok(json!({ "items": app.plugins.list() }))
+        }
         ("GET", ["plugins", name, "settings"]) => {
             let (values, schema) = app.plugins.settings(name).ok_or_else(|| missing("no such plugin"))?;
             Ok(json!({ "values": values, "schema": schema }))
@@ -801,7 +830,7 @@ pub fn snapshot(app: &App) -> Value {
     let conns = app.hub.conns.read();
     let authed = conns.values().filter(|c| !c.authed.read().is_empty()).count();
     let s = *app.metrics.sample.lock();
-    let (files, bytes) = app.blossom.as_ref().map_or((0, 0), |b| b.totals());
+    let (files, bytes) = app.blossom.totals();
     let r = |x: f64| (x * 100.0).round() / 100.0;
     json!({
         "at": now(), "uptimeSec": app.metrics.started.elapsed().as_secs(), "connections": conns.len(), "authedConnections": authed,
@@ -905,6 +934,9 @@ fn reload_ip_rules(app: &App) {
 }
 
 async fn misc(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) -> R {
+    if let Some(x) = server::groups(app, me, m, p, v).await {
+        return x;
+    }
     match (m, p) {
         ("GET", ["dashboard", "snapshot"]) => {
             me.need("dashboard.view")?;
@@ -916,7 +948,7 @@ async fn misc(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) 
             Ok(json!({
                 "name": app.settings().info.name, "version": VERSION, "uptimeSec": app.metrics.started.elapsed().as_secs(), "dbEngine": "lmdb",
                 "dbBytes": app.store.size_bytes(), "events": app.store.len(), "nips": crate::http::nips(app), "relayPubkey": hex(&app.pubkey),
-                "publicUrl": app.cfg.url(), "wsUrl": app.cfg.ws_url(), "blossomEnabled": app.blossom.is_some(), "geoipEnabled": app.geo.enabled(), "pushEnabled": true,
+                "publicUrl": app.cfg().url(), "wsUrl": app.cfg().ws_url(), "blossomEnabled": app.cfg().blossom.enabled, "geoipEnabled": app.geo.enabled(), "pushEnabled": true,
                 "searchEnabled": app.settings().search.enabled, "memoryRss": rss, "memoryPrivate": anon, "cpus": std::thread::available_parallelism().map_or(1, |n| n.get()),
             }))
         }
@@ -1062,6 +1094,6 @@ async fn misc(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) 
 }
 fn invite_view(app: &App, i: &Invite) -> Value {
     let mut v = serde_json::to_value(i).unwrap();
-    v["url"] = format!("{}/invite/{}", app.cfg.url(), i.code).into();
+    v["url"] = format!("{}/invite/{}", app.cfg().url(), i.code).into();
     v
 }

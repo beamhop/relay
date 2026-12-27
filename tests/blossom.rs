@@ -652,7 +652,7 @@ async fn in_process(settings: Value) -> (Arc<beamhop::app::App>, Relay) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moderation() {
     let (app, r) = in_process(json!({ "blossom": { "requireApproval": true } })).await;
-    let b = app.blossom.as_ref().unwrap();
+    let b = &app.blossom;
     let (u, own, d) = (key(1), key(OWNER), picture(400, 400, image::ImageFormat::Png, 255));
     let (h, by) = (sha(&d), "mod");
     let path = format!("/{h}");
@@ -726,7 +726,7 @@ async fn moderation() {
         let (p, _) = tokio::join!(put(&r, &u, &d, ""), b.remove(&app, &h, true, by));
         assert!(matches!(p.status, 201 | 403));
         assert_eq!(r.get(&format!("/{h}")).await.status, 404);
-        assert!(!app.cfg.data_dir.join(format!("blobs/{}/{}/{h}", &h[..2], &h[2..4])).exists());
+        assert!(!app.cfg().data_dir.join(format!("blobs/{}/{}/{h}", &h[..2], &h[2..4])).exists());
     }
 }
 
@@ -969,7 +969,7 @@ async fn s3_with_a_public_address() {
     let mut c = beamhop::config::Config { data_dir: r.dir.join("data"), ..Default::default() };
     c.blossom.s3 = Some(serde_json::from_value(s3_config(port, Some("https://cdn.example/"))["s3"].clone()).unwrap());
     let (app, _) = beamhop::app::App::open(c, tokio::runtime::Handle::current()).unwrap();
-    let b = app.blossom.as_ref().unwrap();
+    let b = &app.blossom;
     b.set_status(&app, &h, "approved", "mod").await.unwrap();
     assert!(keys().contains(&h) && keys().contains(&format!("{h}.thumb.webp")) && !keys().iter().any(|k| k.starts_with("quarantine-")));
     b.set_status(&app, &h, "blocked", "mod").await.unwrap();
@@ -980,4 +980,103 @@ async fn s3_with_a_public_address() {
 async fn change(r: &mut Relay, settings: Value) {
     r.signal("-TERM");
     set_stopped(r, settings).await;
+}
+
+// ------------------------------------------------------------------ the panel's Storage page
+
+async fn storage(r: &Relay, method: &str, path: &str, v: Value) -> Reply {
+    r.api(&r.owner, method, &format!("/admin/api/storage{path}"), v).await
+}
+async fn moved(r: &Relay) -> Value {
+    for _ in 0..400 {
+        let v = storage(r, "GET", "", Value::Null).await.json();
+        if v["move"]["running"] == false {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("still moving");
+}
+fn bucket(port: u16, public: Option<&str>, secret: &str) -> Value {
+    let mut v = s3_config(port, public)["s3"].clone();
+    (v["kind"], v["secretAccessKey"]) = ("s3".into(), secret.into());
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_storage() {
+    let (port, s3) = fake_s3().await;
+    let mut r = relay(json!({ "blossom": { "allowedMimeTypes": [] } }), json!({})).await;
+    let keys = || s3.lock().unwrap().objects.keys().cloned().collect::<Vec<_>>();
+    let u = key(1);
+    let mut all: Vec<Vec<u8>> = (0..12).map(|_| png_bytes()).collect();
+    all.push(picture(500, 300, image::ImageFormat::Png, 255));
+    for d in &all {
+        assert_eq!(put(&r, &u, d, "").await.status, 201);
+    }
+    let served = async |r: &Relay, all: &[Vec<u8>]| {
+        for d in all {
+            assert!(r.get(&format!("/{}", sha(d))).await.body == *d);
+        }
+        assert_eq!(r.get(&format!("/thumb/{}.webp", sha(&all[12]))).await.status, 200);
+    };
+    // only owners, and nothing changes unless the new place works
+    assert_eq!(r.api(&key(2), "GET", "/admin/api/storage", Value::Null).await.status, 401);
+    for (v, why) in [(json!({ "kind": "disk", "path": "relative" }), "full path"), (json!({ "kind": "disk", "path": "/proc/nope" }), "/proc/nope"),
+        (json!({ "kind": "s3", "endpoint": "http://127.0.0.1:1", "bucket": "b" }), "secret"), (bucket(1, None, "x"), "S3")] {
+        let t = storage(&r, "POST", "/test", json!({ "storage": v })).await;
+        assert!(t.status == 400 && t.json()["error"].as_str().unwrap().contains(why), "{}", t.text());
+        assert_eq!(storage(&r, "PUT", "", json!({ "storage": v })).await.status, 400);
+    }
+    assert_eq!(storage(&r, "POST", "/test", json!({ "storage": bucket(port, None, "secret") })).await.json()["ok"], true);
+    // without moving: new files go to the bucket, the others are still served from disk, also after a restart
+    let v = storage(&r, "PUT", "", json!({ "storage": bucket(port, None, "secret"), "move": false })).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    assert!(!v.text().contains("\"secret\"") && v.json()["main"]["secretSet"] == true && v.json()["old"]["kind"] == "disk");
+    all.push(png_bytes());
+    assert_eq!(put(&r, &u, &all[13], "").await.status, 201);
+    assert_eq!(keys(), [sha(&all[13])]);
+    r.signal("-TERM");
+    r.boot().await;
+    served(&r, &all).await;
+    // moving, while everything stays available; one that fails is kept and tried again
+    s3.lock().unwrap().fail = vec![500, 500, 500];
+    assert_eq!(storage(&r, "POST", "/move", json!({})).await.status, 200);
+    let v = moved(&r).await;
+    assert!(v["move"]["failed"] == 1 && v["old"]["kind"] == "disk", "{v}");
+    served(&r, &all).await;
+    storage(&r, "POST", "/move", json!({})).await;
+    served(&r, &all).await;
+    let v = moved(&r).await;
+    assert_eq!((&v["move"]["failed"], &v["old"]), (&json!(0), &Value::Null), "{v}");
+    assert_eq!((files(&r).len(), keys().len()), (0, 15));
+    served(&r, &all).await;
+    // and back to another folder, with a deletion in between
+    let dir = r.dir.join("elsewhere");
+    assert_eq!(storage(&r, "PUT", "", json!({ "storage": { "kind": "disk", "path": dir }, "move": true })).await.status, 200);
+    let gone = all.pop().unwrap();
+    assert_eq!(del(&r, &u, &sha(&gone)).await.status, 200);
+    assert_eq!(moved(&r).await["old"], Value::Null);
+    until("the bucket is empty", || keys().is_empty()).await;
+    served(&r, &all).await;
+    assert_eq!(r.get(&format!("/{}", sha(&gone))).await.status, 404);
+    // a damaged file isn't passed on
+    let h = sha(&all[0]);
+    std::fs::write(dir.join(&h[..2]).join(&h[2..4]).join(&h), vec![0; all[0].len()]).unwrap();
+    storage(&r, "PUT", "", json!({ "storage": { "kind": "disk", "path": r.dir.join("third") }, "move": true })).await;
+    let v = moved(&r).await;
+    assert!(v["move"]["failed"] == 1 && v["move"]["error"].as_str().unwrap().contains("damaged"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_files_follow_new_credentials() {
+    let (port, s3) = fake_s3().await;
+    let r = relay(json!({ "blossom": { "allowedMimeTypes": [], "requireApproval": true } }), s3_config(port, Some("https://cdn.example"))).await;
+    let (u, d) = (key(1), png_bytes());
+    assert_eq!(put(&r, &u, &d, "").await.status, 201);
+    let before = s3.lock().unwrap().objects.keys().next().unwrap().clone();
+    let v = storage(&r, "PUT", "", json!({ "storage": bucket(port, Some("https://cdn.example"), "another secret") })).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    assert!(v.json()["old"].is_null() && !s3.lock().unwrap().objects.contains_key(&before));
+    assert_eq!(as_user(&r, &u, &format!("/{}", sha(&d)), "get").await.body, d);
 }

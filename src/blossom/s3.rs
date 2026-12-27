@@ -249,10 +249,28 @@ impl S3 {
         }
         Ok(())
     }
-    /// Writes and removes a small object, so a wrong setup shows at start instead of with the first upload.
+    /// Whether blobs that aren't public have other names under these settings.
+    pub fn hides_differently(&self, other: &S3) -> bool {
+        self.key("x", false, true) != other.key("x", false, true)
+    }
+    /// Renames a hidden blob from what it was called under the previous settings for this bucket.
+    pub async fn adopt(&self, before: &S3, sha: &str, thumb: bool) -> Result<(), String> {
+        for t in [false, true].into_iter().take(1 + thumb as usize) {
+            self.move_key(&before.key(sha, t, true), &self.key(sha, t, true)).await?;
+        }
+        Ok(())
+    }
+    /// Writes, reads and removes a small object, so a wrong setup shows right away instead of with the first upload.
     pub async fn check(&self) -> Result<(), String> {
         let key = format!("beamhop-startup-check-{}", hex(&random::<6>()));
         self.put_key(&key, Payload::Bytes(&Bytes::from_static(b"ok")), "text/plain").await?;
+        let r = self.request("GET", &key, &[], Payload::None, TIMEOUT).await?;
+        if !r.status().is_success() {
+            return fail(r, "GET", &key).await;
+        }
+        if text(r).await != "ok" {
+            return Err("the bucket returned something else than what was written".into());
+        }
         self.delete_key(&key).await
     }
 }

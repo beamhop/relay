@@ -1,0 +1,270 @@
+//! Running the relay itself from the panel: server settings, storage, the location database, upkeep, log and backups.
+use super::*;
+use crate::blossom::{disk::FileBody, place};
+use crate::event::{Ev, Tags};
+use crate::server::{self, Storage};
+use crate::util::{now, random};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn owner(me: &Me) -> R<()> {
+    if me.role == Role::Owner { Ok(()) } else { Err(forbidden("only owners can do this", "forbidden")) }
+}
+
+/// Receives an upload into a file in the data folder; removed again unless it's renamed.
+async fn receive(app: &App, body: Option<Incoming>, max: u64) -> R<PathBuf> {
+    let mut body = body.ok_or_else(|| bad("no file"))?;
+    let path = app.base.data_dir.join(format!("upload-{}", hex(&random::<8>())));
+    let mut f = std::fs::File::create(&path).map_err(|e| E(500, format!("{}: {e}", path.display()), None))?;
+    let mut size = 0;
+    let r = async {
+        while let Some(x) = tokio::time::timeout(Duration::from_secs(60), body.frame()).await.map_err(|_| E(408, "the upload stalled".into(), None))? {
+            let Ok(d) = x.map_err(|_| bad("the upload broke off"))?.into_data() else { continue };
+            size += d.len() as u64;
+            if size > max {
+                return Err(E(413, format!("the file is larger than {} MB", max >> 20), Some("validation")));
+            }
+            tokio::task::block_in_place(|| f.write_all(&d)).map_err(|e| E(500, e.to_string(), None))?;
+        }
+        tokio::task::block_in_place(|| f.sync_all()).map_err(|e| E(500, e.to_string(), None))?;
+        if size == 0 { Err(bad("the file is empty")) } else { Ok(()) }
+    };
+    match r.await {
+        Ok(()) => Ok(path),
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            Err(e)
+        }
+    }
+}
+
+/// Requests whose body or answer is a file; None for any other.
+pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
+    let p: Vec<String> = path.split('/').map(crate::http::unescape).collect();
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    let (what, name) = match (r.method.as_str(), &p[..]) {
+        ("PUT", ["server", "geoip"]) => ("geoip", ""),
+        ("PUT", ["plugins", n]) => ("plugin", *n),
+        ("GET", ["server", "backup", n]) => ("backup", *n),
+        _ => return None,
+    };
+    Some(async {
+        let body = r.body.take();
+        let me = auth::identify(app, r, b"")?.ok_or_else(|| E(401, "sign in first".into(), Some("unauthorized")))?;
+        match what {
+            "geoip" => {
+                owner(&me)?;
+                let f = receive(app, body, 512 << 20).await?;
+                if let Err(e) = crate::geo::read(&f) {
+                    let _ = std::fs::remove_file(&f);
+                    return Err(bad(format!("this isn't a usable location database: {e}")));
+                }
+                std::fs::rename(&f, server::geoip_path(&app.base)).map_err(|e| E(500, e.to_string(), None))?;
+                app.geo.reload(&app.base);
+                log(app, &me, "server.geoip", None, json!({ "type": app.geo.kind() }));
+                Ok(json_reply(200, &server::view(app)))
+            }
+            "plugin" => {
+                me.need("plugins.manage")?;
+                let f = receive(app, body, 32 << 20).await?;
+                let b = std::fs::read(&f);
+                let _ = std::fs::remove_file(&f);
+                let b = b.map_err(|e| E(500, e.to_string(), None))?;
+                app.plugins.install(app, name, b).await.map_err(|e| E(400, e, Some("plugin_error")))?;
+                log(app, &me, "plugin.install", Some(name), json!({}));
+                Ok(json_reply(200, &json!({ "items": app.plugins.list() })))
+            }
+            _ => {
+                owner(&me)?;
+                let ok = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+                let f = app.base.data_dir.join(format!("backup-{name}.mdb"));
+                let (body, n) = if ok { FileBody::open(&f, None, None).ok().flatten() } else { None }.ok_or_else(|| missing("this backup was already downloaded; make a new one"))?;
+                // the open file stays readable until the download ends
+                let _ = std::fs::remove_file(&f);
+                let mut resp = Resp::new(body);
+                resp.headers_mut().insert("content-type", "application/octet-stream".parse().unwrap());
+                Ok(with(resp, &[("content-length", &n.to_string()), ("content-disposition", &format!("attachment; filename=\"beamhop-{}.mdb\"", now()))]))
+            }
+        }
+    }.await)
+}
+/// Removes uploads and backups nobody finished or fetched.
+pub fn sweep(app: &App, older_than: Duration) {
+    for f in std::fs::read_dir(&app.base.data_dir).into_iter().flatten().flatten() {
+        let n = f.file_name().to_string_lossy().into_owned();
+        let old = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= older_than));
+        if old && (n.starts_with("upload-") || (n.starts_with("backup-") && n.ends_with(".mdb"))) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+pub async fn storage(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> R {
+    owner(me)?;
+    let parse = || serde_json::from_value::<Storage>(v["storage"].clone()).map_err(|e| bad(format!("storage: {e}")));
+    let fail = |e: String| E(400, e, Some("storage_error"));
+    match (m, p) {
+        ("GET", ["storage"]) => {}
+        ("POST", ["storage", "test"]) => {
+            let ms = place::test(app, parse()?).await.map_err(fail)?;
+            return Ok(json!({ "ok": true, "ms": ms }));
+        }
+        ("PUT", ["storage"]) => {
+            auth::fresh(app, me, v).await?;
+            let s = parse()?;
+            let (seen, bring) = (s.view(), v["move"] == true);
+            // finished even if the panel is closed meanwhile
+            let a = app.clone();
+            tokio::spawn(async move { place::switch(&a, s, bring).await }).await.map_err(|e| E(500, e.to_string(), None))?.map_err(fail)?;
+            log(app, me, "storage.switch", None, json!({ "to": seen, "move": bring }));
+        }
+        ("POST", ["storage", "move"]) => {
+            place::begin_move(app).await.map_err(fail)?;
+            log(app, me, "storage.move", None, json!({}));
+        }
+        ("POST", ["storage", "stop"]) => {
+            place::stop_move(app).await?;
+            log(app, me, "storage.stop", None, json!({}));
+        }
+        _ => return Err(api::no_route()),
+    }
+    Ok(place::view(app))
+}
+
+pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> R {
+    owner(me)?;
+    match (m, p) {
+        ("GET", ["server"]) => Ok(server::view(app)),
+        ("PATCH", ["server"]) => {
+            let mut o = v["values"].as_object().cloned().ok_or_else(|| bad("values must be an object"))?;
+            if o.contains_key("metricsToken") {
+                auth::fresh(app, me, v).await?;
+            }
+            server::update(app, &o).await.map_err(bad)?;
+            if let Some(t) = o.get_mut("metricsToken").filter(|t| !t.is_null()) {
+                *t = "(hidden)".into();
+            }
+            log(app, me, "server.update", None, json!({ "values": o }));
+            Ok(server::view(app))
+        }
+        ("DELETE", ["server", "geoip"]) => {
+            let _ = std::fs::remove_file(server::geoip_path(&app.base));
+            app.geo.reload(&app.base);
+            log(app, me, "server.geoip", None, json!({ "removed": true }));
+            Ok(server::view(app))
+        }
+        ("GET", ["server", "log"]) => Ok(json!({ "items": crate::log::recent().into_iter().map(|(t, l, s)| json!({ "at": t, "level": l, "text": s })).collect::<Vec<_>>() })),
+        ("POST", ["server", "run"]) => {
+            let task = v["task"].as_str().unwrap_or("");
+            let out = match task {
+                "retention" => json!({ "deleted": crate::jobs::retention(app).await }),
+                "search" => {
+                    app.writer.run(crate::search::clear).await?;
+                    json!({ "ok": true })
+                }
+                _ => return Err(bad("unknown task")),
+            };
+            log(app, me, "server.run", None, json!({ "task": task }));
+            Ok(out)
+        }
+        ("POST", ["server", "backup"]) => {
+            auth::fresh(app, me, v).await?;
+            sweep(app, Duration::ZERO);
+            let need = app.store.size_bytes();
+            if server::free_space(&app.base.data_dir).is_some_and(|f| f < need + (64 << 20)) {
+                return Err(E(507, "there isn't enough free disk space for a copy of the database".into(), Some("no_space")));
+            }
+            let id = hex(&random::<8>());
+            let (store, f) = (app.store.clone(), app.base.data_dir.join(format!("backup-{id}.mdb")));
+            let made = tokio::task::spawn_blocking(move || {
+                store.env.copy_to_path(&f, heed::CompactionOption::Enabled).map_err(|e| e.to_string())?;
+                std::fs::metadata(&f).map(|m| m.len()).map_err(|e| e.to_string())
+            });
+            let size = made.await.map_err(|e| E(500, e.to_string(), None))??;
+            log(app, me, "server.backup", None, json!({ "bytes": size }));
+            Ok(json!({ "id": id, "size": size }))
+        }
+        _ => Err(api::no_route()),
+    }
+}
+
+/// Changes a group by publishing the event a group admin would, signed by the relay.
+async fn control(app: &Arc<App>, id: &str, kind: u16, tags: Vec<Vec<String>>) -> R<()> {
+    let mut t = Tags::default();
+    t.push(["h", id]);
+    tags.iter().for_each(|x| t.push(x));
+    // two equal changes within a second are still two events
+    t.push(["via", "admin panel", &hex(&random::<6>())]);
+    let ev = Ev::sign(&app.key, kind, now(), t, String::new());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.publish(ev, 0, crate::app::Src::Import { bypass: true }, Box::new(move |ok, m| drop(tx.send((ok, m)))));
+    match rx.await {
+        Ok((true, _)) => Ok(()),
+        Ok((false, m)) => Err(bad(m.split_once(": ").map_or(m.clone(), |x| x.1.to_string()))),
+        Err(_) => Err(E(500, "the change was lost".into(), None)),
+    }
+}
+fn metadata(v: &Value, was: &Value) -> R<Vec<Vec<String>>> {
+    let mut t = vec![];
+    for k in ["name", "about", "picture"] {
+        let s = v.get(k).unwrap_or(&was[k]).as_str().unwrap_or("").trim();
+        if s.chars().count() > 2000 {
+            return Err(bad(format!("{k} is too long")));
+        }
+        if !s.is_empty() {
+            t.push(vec![k.to_string(), s.to_string()]);
+        }
+    }
+    for k in ["private", "closed", "restricted", "hidden"] {
+        if v.get(k).unwrap_or(&was[k]) == true {
+            t.push(vec![k.to_string()]);
+        }
+    }
+    Ok(t)
+}
+/// Creating and editing groups; None when the path isn't one of these.
+pub async fn groups(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> Option<R> {
+    if !matches!((m, p), ("POST", ["groups"]) | ("PATCH", ["groups", _]) | ("PUT" | "DELETE", ["groups", _, "members", _])) {
+        return None;
+    }
+    Some(async {
+        me.need("groups.manage")?;
+        if !app.settings().groups.enabled {
+            return Err(bad("groups are turned off in the settings"));
+        }
+        let person = |pk: &Key32, roles: &[&str]| vec![[&["p".to_string(), hex(pk)][..], &roles.iter().map(|r| r.to_string()).collect::<Vec<_>>()].concat()];
+        let id = match p {
+            ["groups"] => {
+                let id = v["id"].as_str().map(str::trim).filter(|i| !i.is_empty()).map_or_else(|| hex(&random::<8>()), String::from);
+                let admin = v["admin"].as_str().map_or(Ok(me.pk), api::pubkey)?;
+                control(app, &id, 9007, metadata(v, &Value::Null)?).await?;
+                control(app, &id, 9000, person(&admin, &["admin"])).await?;
+                control(app, &id, 9001, person(&app.pubkey, &[])).await?;
+                log(app, me, "group.create", Some(&id), json!({ "admin": hex(&admin) }));
+                id
+            }
+            ["groups", id] => {
+                let was = app.groups.get(id).ok_or_else(|| missing("no such group"))?;
+                control(app, id, 9002, metadata(v, &was)?).await?;
+                log(app, me, "group.update", Some(id), v.clone());
+                id.to_string()
+            }
+            ["groups", id, _, who] => {
+                let pk = api::pubkey(who)?;
+                if m == "DELETE" {
+                    control(app, id, 9001, person(&pk, &[])).await?;
+                } else {
+                    let roles: Vec<&str> = v["roles"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    control(app, id, 9000, person(&pk, &roles)).await?;
+                }
+                log(app, me, if m == "DELETE" { "group.member.remove" } else { "group.member.put" }, Some(id), json!({ "pubkey": hex(&pk), "roles": v["roles"] }));
+                id.to_string()
+            }
+            _ => unreachable!(),
+        };
+        app.groups.get(&id).ok_or_else(|| missing("no such group"))
+    }.await)
+}

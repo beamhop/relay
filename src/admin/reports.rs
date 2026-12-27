@@ -30,7 +30,7 @@ fn subject(app: &Arc<App>, r: &Report) -> Option<Key32> {
     if let Some(e) = r.event.and_then(|e| app.store.get(&e).ok()?) {
         return Some(*e.view().pubkey());
     }
-    if let Some(b) = r.blob.as_ref().and_then(|x| app.blossom.as_ref()?.get(app, x)) {
+    if let Some(b) = r.blob.as_ref().and_then(|x| app.blossom.get(app, x)) {
         let o: Vec<Key32> = b["owners"].as_array()?.iter().filter_map(|o| unhex(o.as_str()?)).collect();
         return match r.target {
             Some(t) if o.contains(&t) => Some(t),
@@ -152,7 +152,8 @@ async fn resolve(app: &Arc<App>, me: &Me, id: &str, action: &str, note: Option<&
     if media || (action == "delete-and-ban" && r.blob.is_some()) {
         me.need("media.moderate")?;
         let x = r.blob.as_ref().ok_or_else(|| bad("this report isn't about a file"))?;
-        if let (Some(b), true) = (&app.blossom, done.0.insert(x.clone())) {
+        if done.0.insert(x.clone()) {
+            let b = &app.blossom;
             for o in b.get(app, x).iter().flat_map(|b| b["owners"].as_array().cloned().unwrap_or_default()) {
                 if let Some(o) = o.as_str().and_then(unhex) {
                     me.may_delete_from(app, &o)?;

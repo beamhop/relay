@@ -159,6 +159,11 @@ pub fn each_recent(s: &Store, mut f: impl FnMut(&str) -> bool) {
     let _ = s.kv_scan("btime", None, false, |k, _| f(&k[13..]));
 }
 
+/// Blobs that aren't public, and whether they have a thumbnail.
+pub fn hidden(s: &Store) -> Vec<(String, bool)> {
+    s.kv_list::<Blob>("blob").into_iter().filter(|b| b.1.hidden()).map(|(sha, b)| (sha, b.thumb.is_some())).collect()
+}
+
 fn count(w: &mut WTx, f: impl FnOnce(&mut Stats)) -> Res<Stats> {
     let mut s: Stats = w.get("bstat", "all").unwrap_or_default();
     s.seq += 1;
@@ -313,6 +318,14 @@ pub fn remove(w: &mut WTx, sha: &str, block: bool, by: &str, at: u64) -> Res<Opt
         drop_owner(w, sha, &pk, b.size)?;
     }
     erase(w, sha, &b).map(Some)
+}
+/// Refuses a file nobody has uploaded yet. False when it was refused already.
+pub fn block(w: &mut WTx, sha: &str, reason: &str, by: &str) -> Res<bool> {
+    if w.get::<Block>("bblock", sha).is_some() {
+        return Ok(false);
+    }
+    w.kv_put("bblock", sha, &Block { reason: reason.into(), by: by.into(), at: now() })?;
+    Ok(true)
 }
 pub fn unblock(w: &mut WTx, sha: &str) -> Res<bool> {
     let had = w.kv_del("bblock", sha)?;

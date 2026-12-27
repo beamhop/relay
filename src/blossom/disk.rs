@@ -108,7 +108,16 @@ pub fn store(root: &Path, key: &str, t: &Temp) -> io::Result<()> {
     let dir = to.parent().unwrap();
     let new = !dir.exists();
     std::fs::create_dir_all(dir)?;
-    std::fs::rename(&t.path, &to)?;
+    match std::fs::rename(&t.path, &to) {
+        // received before the storage was switched to another disk
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            let near = Temp::new(root)?;
+            std::fs::copy(&t.path, &near.path)?;
+            near.file.sync_all()?;
+            std::fs::rename(&near.path, &to)?;
+        }
+        r => r?,
+    }
     sync_dir(dir)?;
     if new {
         sync_dir(dir.parent().unwrap())?;

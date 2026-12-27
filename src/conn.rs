@@ -535,7 +535,7 @@ impl Client {
             if ev.tags.find("challenge") != Some(&*self.challenge) {
                 return Err("invalid: challenge does not match");
             }
-            if !ev.tags.find("relay").is_some_and(|r| same_relay_url(r, &self.app.cfg.ws_url())) {
+            if !ev.tags.find("relay").is_some_and(|r| same_relay_url(r, &self.app.cfg().ws_url())) {
                 return Err("invalid: relay tag does not match this relay");
             }
             if ev.compute_id() != ev.id || !ev.verify_sig() {

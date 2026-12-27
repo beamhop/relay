@@ -27,7 +27,6 @@ struct Device {
 pub struct Push {
     key: EcdsaKeyPair,
     public: String,
-    subject: String,
     /// refused deliveries in a row, by endpoint
     failures: Mutex<HashMap<String, u8>>,
 }
@@ -37,11 +36,10 @@ pub fn new_key() -> Vec<u8> {
 }
 
 impl Push {
-    pub fn new(pkcs8: &[u8], cfg: &crate::config::Config) -> Result<Push, String> {
+    pub fn new(pkcs8: &[u8]) -> Result<Push, String> {
         let key = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, &SystemRandom::new()).map_err(|e| format!("push key: {e}"))?;
         let public = B64.encode(key.public_key().as_ref());
-        let subject = cfg.push_subject.clone().unwrap_or_else(|| if cfg.url().starts_with("https://") { cfg.url() } else { "mailto:admin@localhost".into() });
-        Ok(Push { key, public, subject, failures: Default::default() })
+        Ok(Push { key, public, failures: Default::default() })
     }
     /// Devices leave with the session that added them.
     pub fn drop_sessions(&self, app: &App, ids: &[String]) {
@@ -50,10 +48,11 @@ impl Push {
             app.writer.submit(move |w| gone.iter().try_for_each(|g| w.kv_del("push", g).map(|_| ())), |_| {});
         }
     }
-    fn vapid(&self, endpoint: &str) -> String {
+    fn vapid(&self, cfg: &crate::config::Config, endpoint: &str) -> String {
         let aud = endpoint.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+        let subject = cfg.push_subject.clone().unwrap_or_else(|| if cfg.url().starts_with("https://") { cfg.url() } else { "mailto:admin@localhost".into() });
         let head = B64.encode(r#"{"typ":"JWT","alg":"ES256"}"#);
-        let claims = B64.encode(json!({ "aud": aud, "exp": now() + 12 * 3600, "sub": self.subject }).to_string());
+        let claims = B64.encode(json!({ "aud": aud, "exp": now() + 12 * 3600, "sub": subject }).to_string());
         let body = format!("{head}.{claims}");
         let sig = self.key.sign(&SystemRandom::new(), body.as_bytes()).map(|s| B64.encode(s.as_ref())).unwrap_or_default();
         format!("vapid t={body}.{sig}, k={}", self.public)
@@ -106,6 +105,16 @@ fn encrypt(p256dh: &[u8], auth: &[u8], text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Sends to one person's devices, whatever they subscribed to. Returns the services' answers.
+async fn try_out(app: &Arc<App>, pk: &str) -> Vec<Result<u16, String>> {
+    let msg = json!({ "title": "It works", "body": "Notifications from your relay arrive on this device.", "url": "/admin/account", "tag": "test" }).to_string();
+    let mut out = vec![];
+    for (_, d) in devices(app).into_iter().filter(|d| d.1.pubkey == pk) {
+        out.push(send(app, &d, msg.as_bytes()).await);
+    }
+    out
+}
+
 async fn deliver(app: &Arc<App>, topic: &str, title: &str, text: &str, url: &str, tag: &str) {
     let need = if topic == "reports" { "reports.view" } else { "dashboard.view" };
     let msg = json!({ "title": title, "body": text.chars().take(300).collect::<String>(), "url": url, "tag": tag }).to_string();
@@ -143,7 +152,7 @@ async fn send(app: &App, d: &Device, msg: &[u8]) -> Result<u16, String> {
     let (Some(k), Some(a)) = (decode(&d.p256dh), decode(&d.auth)) else { return Ok(400) };
     let body = encrypt(&k, &a, msg).ok_or("could not encrypt a push message")?;
     let r = hyper::Request::post(&d.endpoint).header("ttl", "86400").header("urgency", "normal").header("content-encoding", "aes128gcm")
-        .header("content-type", "application/octet-stream").header("content-length", body.len()).header("authorization", app.admin.push.vapid(&d.endpoint))
+        .header("content-type", "application/octet-stream").header("content-length", body.len()).header("authorization", app.admin.push.vapid(&app.cfg(), &d.endpoint))
         .body(crate::http::full(Bytes::from(body))).map_err(|e| e.to_string())?;
     let o = crate::fetch::FetchOpts { allow_private: false, timeout: Duration::from_secs(15), ports: Some(&[443]) };
     Ok(crate::fetch::send(r, o).await?.status().as_u16())
@@ -211,6 +220,19 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
             }
             app.writer.run(move |w| w.kv_put("push", &id, &d)).await?;
             Ok(json!({ "ok": true }))
+        }
+        ("POST", ["push", "test"]) => {
+            let r = try_out(app, &me.hex()).await;
+            if r.is_empty() {
+                return Err(bad("none of your devices gets notifications yet"));
+            }
+            let sent = r.iter().filter(|r| matches!(r, Ok(200..=299))).count();
+            let why = r.iter().find_map(|r| match r {
+                Ok(200..=299) => None,
+                Ok(s) => Some(format!("the push service answered {s}")),
+                Err(e) => Some(e.clone()),
+            });
+            Ok(json!({ "sent": sent, "devices": r.len(), "error": why }))
         }
         ("POST", ["push", "unsubscribe"]) => {
             let id = hex(&crate::util::sha256(v["endpoint"].as_str().unwrap_or("").as_bytes()));

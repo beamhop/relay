@@ -68,10 +68,14 @@ pub struct Plugin {
 struct Entry {
     about: About,
     file: PathBuf,
+    /// put there by the panel, which may also remove it
+    uploaded: bool,
     error: Option<String>,
 }
 
 pub struct Plugins {
+    /// the configured folder, and the one the panel uploads to
+    dirs: [Option<PathBuf>; 2],
     entries: Mutex<BTreeMap<String, Entry>>,
     active: ArcSwap<Vec<Arc<Plugin>>>,
     /// some running plugin hides events from readers
@@ -114,15 +118,73 @@ fn trap(e: &wasmtime::Error) -> String {
 
 impl Plugins {
     pub fn new(cfg: &Config, _: &Store) -> Result<Plugins, String> {
-        let dir = cfg.plugins_dir.clone().unwrap_or_else(|| cfg.data_dir.join("plugins"));
-        let mut entries = BTreeMap::new();
-        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()) {
-            if f.extension().is_some_and(|e| e == "wasm") {
-                let name = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                entries.insert(name.clone(), Entry { about: About { name, ..Default::default() }, file: f, error: None });
+        let p = Plugins {
+            entries: Default::default(), active: Default::default(), reads: false.into(), engine: OnceLock::new(), app: Default::default(),
+            dirs: [cfg.plugins_dir.clone(), Some(cfg.data_dir.join("plugins"))],
+        };
+        p.scan();
+        Ok(p)
+    }
+    /// Looks for new and removed files. One uploaded in the panel wins over a configured one of the same name.
+    fn scan(&self) {
+        let mut found = BTreeMap::new();
+        for (i, dir) in self.dirs.iter().enumerate() {
+            for f in dir.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|f| f.path()) {
+                if f.extension().is_some_and(|e| e == "wasm") {
+                    found.insert(f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), (f, i == 1));
+                }
             }
         }
-        Ok(Plugins { entries: Mutex::new(entries), active: Default::default(), reads: false.into(), engine: OnceLock::new(), app: Default::default() })
+        let mut e = self.entries.lock();
+        e.retain(|n, _| found.contains_key(n));
+        for (name, (file, uploaded)) in found {
+            let about = About { name: name.clone(), ..Default::default() };
+            let x = e.entry(name).or_insert(Entry { about, file: file.clone(), uploaded, error: None });
+            (x.file, x.uploaded) = (file, uploaded);
+        }
+    }
+    /// Installs a plugin or replaces it by another version, which then runs if the previous one did.
+    pub async fn install(&self, app: &Arc<App>, name: &str, wasm: Vec<u8>) -> Result<(), String> {
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+            return Err("a plugin's name can use a-z, 0-9, - and _".into());
+        }
+        let dir = self.dirs[1].clone().ok_or("no plugin folder")?;
+        let (to, tmp) = (dir.join(format!("{name}.wasm")), dir.join(format!("{name}.new")));
+        let on = self.active.load().iter().any(|p| p.name == name);
+        let r = tokio::task::block_in_place(|| {
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &wasm)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            // nothing that can't run replaces something that does
+            let about = self.load(name, &tmp).map(|x| x.0);
+            let about = about.inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
+            std::fs::rename(&tmp, &to).map_err(|e| e.to_string())?;
+            Ok::<_, String>(about)
+        });
+        let about = r?;
+        self.scan();
+        if let Some(e) = self.entries.lock().get_mut(name) {
+            (e.about, e.error) = (about, None);
+        }
+        if on { tokio::task::block_in_place(|| self.start_one(app, name)) } else { Ok(()) }
+    }
+    pub async fn uninstall(&self, app: &Arc<App>, name: &str) -> Result<(), String> {
+        let file = self.entries.lock().get(name).map(|e| (e.file.clone(), e.uploaded)).ok_or("no such plugin")?;
+        if !file.1 {
+            return Err("this plugin comes with the relay's configuration; turn it off instead".into());
+        }
+        self.set_enabled(app, name, false).await?;
+        std::fs::remove_file(&file.0).map_err(|e| e.to_string())?;
+        self.scan();
+        let n = name.to_string();
+        app.writer.run(move |w| {
+            w.kv_del("plugin", &n)?;
+            let ns = format!("plugin-{n}");
+            let mut keys = Vec::new();
+            w.store.kv_scan(&ns, None, false, |k, _| {
+                keys.push(k.to_string());
+                true
+            })?;
+            keys.iter().try_for_each(|k| w.kv_del(&ns, k).map(|_| ()))
+        }).await
     }
 
     fn engine(&self) -> Result<&Engine, String> {
@@ -330,12 +392,13 @@ impl Plugins {
     // ---------------------------------------------------------- management
 
     pub fn list(&self) -> Vec<Value> {
+        self.scan();
         let active = self.active.load();
         self.entries.lock().iter().map(|(n, e)| {
             let on = active.iter().any(|p| p.name == *n);
             json!({
                 "name": n, "version": e.about.version, "description": e.about.description, "enabled": on || e.error.is_some(),
-                "status": if on { "running" } else if e.error.is_some() { "error" } else { "disabled" }, "error": e.error, "settingsSchema": e.about.settings_schema,
+                "status": if on { "running" } else if e.error.is_some() { "error" } else { "disabled" }, "error": e.error, "uploaded": e.uploaded, "settingsSchema": e.about.settings_schema,
                 "hooks": active.iter().find(|p| p.name == *n).map(|p| json!({ "write": p.writes, "read": p.reads, "stored": p.stored })),
             })
         }).collect()
@@ -459,9 +522,6 @@ pub fn start(app: &Arc<App>) {
                 app.alert("critical", &format!("Plugin {n} didn't start"), &e);
             }
         }
-    }
-    if names.is_empty() {
-        return;
     }
     let app = app.clone();
     tokio::spawn(async move {

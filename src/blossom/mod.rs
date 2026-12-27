@@ -1,10 +1,11 @@
 //! Blossom media server: BUD-01/02/04/06/08/11/12. Uploads stream to a temp file while they're hashed and downloads
 //! are sent a chunk at a time, so memory doesn't depend on the size of files.
 mod auth;
-mod disk;
+pub mod disk;
 mod media;
 mod meta;
 mod mime;
+pub mod place;
 mod s3;
 
 use crate::app::App;
@@ -15,14 +16,16 @@ use crate::settings::{AccessMode, Who};
 use crate::users::{Role, Status as UserStatus};
 use crate::util::{Key32, hex, ip_bytes, ip_key, is_private, now};
 use bytes::Bytes;
-use disk::{CHUNK, Chunk, FileBody, Got, Sink};
+use disk::{CHUNK, Chunk, Got, Sink};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, StatusCode, Uri};
 use meta::{Blob, Release, Stats, Status};
 use parking_lot::Mutex;
-use s3::{Payload, S3};
+use crate::server::{Storage, StorageState};
+use arc_swap::ArcSwap;
+use place::{Place, Places};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
@@ -79,10 +82,14 @@ pub struct ListQuery {
 }
 
 pub struct Blossom {
-    root: PathBuf,
-    s3: Option<S3>,
-    base: String,
-    domains: Vec<String>,
+    places: ArcSwap<Places>,
+    /// held while a blob is stored and recorded, so a switch never happens in between
+    gate: tokio::sync::RwLock<()>,
+    /// one switch at a time
+    switching: tokio::sync::Mutex<()>,
+    pub moving: Mutex<place::Progress>,
+    /// the relay's address, and the host names uploads may be signed for
+    address: ArcSwap<(String, Vec<String>)>,
     /// uploads being received, per address
     receiving: Mutex<HashMap<IpAddr, usize>>,
     locks: Locks,
@@ -137,20 +144,24 @@ async fn detached<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static
 
 /// Checks the storage and starts the upkeep. Only for the server, not for other commands on the same data.
 pub fn start(app: &Arc<App>) {
-    let Some(b) = &app.blossom else { return };
+    let b = &app.blossom;
     b.note(app.store.kv_get("bstat", "all").unwrap_or_default());
-    match disk::sweep(&b.root) {
-        Ok(0) => {}
-        Ok(n) => crate::log::info("blossom", &format!("removed {n} interrupted uploads")),
-        Err(e) => crate::log::error("blossom", &format!("{} is not writable, uploads will fail: {e}", b.root.display())),
+    let p = b.places.load_full();
+    for at in [Some(&p.main), p.old.as_ref()].into_iter().flatten() {
+        match at.sweep() {
+            Ok(0) => {}
+            Ok(n) => crate::log::info("blossom", &format!("removed {n} interrupted uploads")),
+            Err(e) => crate::log::error("blossom", &format!("{} is not writable, uploads will fail: {e}", at.name())),
+        }
     }
     let app = app.clone();
     tokio::spawn(async move {
-        let b = app.blossom.as_ref().unwrap();
-        if let Some(s3) = &b.s3 {
-            if let Err(e) = s3.check().await {
-                crate::log::error("blossom", &format!("object storage is not usable, uploads will fail: {e}"));
-            }
+        let b = &app.blossom;
+        if let Err(e) = b.places.load_full().main.check().await {
+            crate::log::error("blossom", &format!("storage is not usable, uploads will fail: {e}"));
+        }
+        if app.store.kv_get::<StorageState>("server", "storage").is_some_and(|s| s.moving) {
+            place::start_move(&app);
         }
         loop {
             for (sha, _) in app.store.kv_list::<u64>("bpurge").into_iter().take(1000) {
@@ -168,14 +179,19 @@ pub fn start(app: &Arc<App>) {
 }
 
 impl Blossom {
-    pub fn new(cfg: &Config) -> Result<Blossom, String> {
-        let base = cfg.url();
-        Ok(Blossom {
-            root: cfg.blossom.path.clone().unwrap_or_else(|| cfg.data_dir.join("blobs")),
-            s3: cfg.blossom.s3.as_ref().map(S3::new).transpose()?,
-            domains: auth::domains(&base),
-            base, receiving: Default::default(), locks: Default::default(), decoding: Semaphore::new(2), totals: Default::default(), warned: false.into(),
-        })
+    pub fn new(cfg: &Config, chosen: StorageState) -> Result<Blossom, String> {
+        let tmp = cfg.data_dir.join("blobs");
+        let main = Place::new(&chosen.main.unwrap_or_else(|| Storage::configured(cfg)), &tmp)?;
+        let old = chosen.old.map(|o| Place::new(&o, &tmp)).transpose()?;
+        let b = Blossom {
+            places: ArcSwap::from_pointee(Places { main, old }), gate: Default::default(), switching: Default::default(), moving: Default::default(), address: Default::default(),
+            receiving: Default::default(), locks: Default::default(), decoding: Semaphore::new(2), totals: Default::default(), warned: false.into(),
+        };
+        b.set_url(&cfg.url());
+        Ok(b)
+    }
+    pub fn set_url(&self, url: &str) {
+        self.address.store(Arc::new((url.to_string(), auth::domains(url))));
     }
     fn note(&self, s: Stats) {
         let mut t = self.totals.lock();
@@ -186,49 +202,48 @@ impl Blossom {
 
     // -------------------------------------------------------------- bytes
 
+    /// Where files are received and changed before they're stored.
+    fn tmp(&self) -> PathBuf {
+        self.places.load().main.tmp().to_owned()
+    }
     /// Stores a received file. The temp file is gone afterwards or removed with `got`.
     async fn put(&self, got: &Arc<Got>, hidden: bool, kind: &str) -> R<()> {
-        if let Some(s3) = &self.s3 {
-            return Ok(s3.put(&got.sha, false, hidden, Payload::File(&got.temp.file, got.size, &got.sha), kind).await?);
-        }
-        let (root, got) = (self.root.clone(), got.clone());
-        Ok(blocking(move || disk::store(&root, &got.sha, &got.temp)).await??)
+        self.places.load_full().main.put(got, hidden, kind).await
     }
     async fn put_thumb(&self, sha: &str, hidden: bool, b: Vec<u8>, kind: &str) -> R<()> {
-        if let Some(s3) = &self.s3 {
-            return Ok(s3.put(sha, true, hidden, Payload::Bytes(&b.into()), kind).await?);
-        }
-        let (root, key) = (self.root.clone(), format!("{sha}.thumb.webp"));
-        Ok(blocking(move || disk::store_bytes(&root, &key, &b)).await??)
+        self.places.load_full().main.put_thumb(sha, hidden, b, kind).await
     }
     /// Whether the bytes are there, all of them.
     async fn has(&self, sha: &str, b: &Blob) -> R<bool> {
-        if let Some(s3) = &self.s3 {
-            return Ok(s3.has(sha, b.hidden(), b.size).await?);
+        let p = self.places.load_full();
+        if p.main.has(sha, b).await? {
+            return Ok(true);
         }
-        let (p, size) = (disk::path(&self.root, sha), b.size);
-        blocking(move || std::fs::metadata(p).is_ok_and(|m| m.len() == size)).await
+        match &p.old {
+            Some(o) => o.has(sha, b).await,
+            None => Ok(false),
+        }
     }
     /// (body, its length if known, whether it's the range asked for)
-    async fn open(&self, sha: &str, b: &Blob, thumb: bool, range: Option<(u64, u64)>) -> R<Option<(Body, Option<u64>, bool)>> {
-        if let Some(s3) = &self.s3 {
-            return Ok(s3.get(sha, thumb, b.hidden(), range).await?);
+    async fn open(&self, sha: &str, b: &Blob, thumb: bool, range: Option<(u64, u64)>) -> R<Option<place::Opened>> {
+        let p = self.places.load_full();
+        let r = p.main.open(sha, b, thumb, range).await;
+        match (&p.old, r) {
+            (Some(o), Ok(None) | Err(_)) => match o.open(sha, b, thumb, range).await? {
+                Some(x) => Ok(Some(x)),
+                // moved between the two looks
+                None => p.main.open(sha, b, thumb, range).await,
+            },
+            (_, r) => r,
         }
-        let p = disk::path(&self.root, &if thumb { format!("{sha}.thumb.webp") } else { sha.to_string() });
-        let size = (!thumb).then_some(b.size);
-        let r = blocking(move || FileBody::open(&p, size, range)).await??;
-        Ok(r.map(|(b, n)| (b, Some(n), range.is_some())))
     }
     /// Deletes the bytes of a blob without a record, under its lock. On failure the upkeep tries again.
     async fn erase(&self, app: &App, sha: &str) {
-        let r = match &self.s3 {
-            Some(s3) => s3.delete(sha).await,
-            None => {
-                let (root, sha) = (self.root.clone(), sha.to_string());
-                tokio::task::spawn_blocking(move || disk::remove(&root, &sha).and(disk::remove(&root, &format!("{sha}.thumb.webp"))))
-                    .await.unwrap_or_else(|_| Err(std::io::Error::other("task failed"))).map_err(|e| e.to_string())
-            }
-        };
+        let p = self.places.load_full();
+        let mut r = p.main.erase(sha).await;
+        if let Some(o) = &p.old {
+            r = o.erase(sha).await.and(r);
+        }
         let sha = sha.to_string();
         match r {
             Ok(()) => app.writer.submit(move |w| w.kv_del("bpurge", &sha).map(|_| ()), |_| {}),
@@ -242,7 +257,8 @@ impl Blossom {
     // -------------------------------------------------------------- admission
 
     fn slot(&self, app: &App, ip: IpAddr) -> R<Slot<'_>> {
-        let c = &app.cfg.blossom;
+        let cfg = app.cfg();
+        let c = &cfg.blossom;
         let ip = ip_key(ip);
         let mut m = self.receiving.lock();
         if m.values().sum::<usize>() >= c.max_concurrent_uploads {
@@ -256,21 +272,21 @@ impl Blossom {
         Ok(Slot(self, ip))
     }
     fn ip_rate(&self, app: &App, ip: IpAddr) -> R<()> {
-        if !app.cfg.trust_proxy && is_private(ip) && !self.warned.swap(true, Relaxed) {
+        if !app.cfg().trust_proxy && is_private(ip) && !self.warned.swap(true, Relaxed) {
             crate::log::warn("blossom", &format!("uploads arrive from {ip}: behind a reverse proxy set trustProxy, or all clients share one set of upload limits"));
         }
-        let n = app.cfg.blossom.uploads_per_minute_per_ip as f32;
+        let n = app.cfg().blossom.uploads_per_minute_per_ip as f32;
         let ok = app.rate.take(app.rate.key("blobip", &[&ip_bytes(ip_key(ip))]), n, n, 1.0);
         if ok { Ok(()) } else { Err(E::new(429, "too many uploads, slow down")) }
     }
     fn pubkey_rate(&self, app: &App, pk: &Key32) -> R<()> {
-        let n = app.cfg.blossom.uploads_per_minute_per_pubkey as f32;
+        let n = app.cfg().blossom.uploads_per_minute_per_pubkey as f32;
         if app.rate.take(app.rate.key("blobpk", &[pk]), n, n, 1.0) { Ok(()) } else { Err(E::new(429, "too many uploads, slow down")) }
     }
     /// `what` arrives from the client: a slow or stalled sender is cut off, and nothing past `max` is kept.
     async fn receive(&self, body: &mut Incoming, max: u64, too_big: impl Fn() -> E, stall: Duration) -> R<Got> {
         const MIN_RATE: u64 = 4096;
-        let root = self.root.clone();
+        let root = self.tmp();
         let mut sink = blocking(move || Sink::new(&root)).await??;
         let mut buf = Chunk::new();
         let (mut total, started) = (0u64, Instant::now());
@@ -308,10 +324,10 @@ impl Blossom {
     // -------------------------------------------------------------- what clients see
 
     fn url(&self, sha: &str, kind: &str) -> String {
-        format!("{}/{sha}.{}", self.base, mime::ext(kind))
+        format!("{}/{sha}.{}", self.address.load().0, mime::ext(kind))
     }
     fn thumb_url(&self, sha: &str) -> String {
-        format!("{}/thumb/{sha}.webp", self.base)
+        format!("{}/thumb/{sha}.webp", self.address.load().0)
     }
     /// BUD-02 blob descriptor
     fn descriptor(&self, sha: &str, b: &Blob, uploaded: u64, original: Option<&str>) -> Value {
@@ -400,12 +416,21 @@ impl Blossom {
         let status = Status::parse(status).ok_or("status must be approved, pending or blocked")?;
         let (app, sha, by) = (app.clone(), sha.to_string(), by.to_string());
         detached(async move {
-            let b = app.blossom.as_ref().unwrap();
+            let b = &app.blossom;
+            let _gate = b.gate.read().await;
             let _lock = b.locks.take(&sha).await;
             let row = meta::blob(&*app.store, &sha).ok_or("blob not found")?;
             // out of public reach before the status says so
-            if let Some(s3) = &b.s3 {
-                s3.hide(&sha, status != Status::Approved, row.thumb.is_some()).await?;
+            let p = b.places.load_full();
+            let mut found = false;
+            for at in [Some(&p.main), p.old.as_ref()].into_iter().flatten() {
+                if p.old.is_none() || at.has(&sha, &row).await.unwrap_or(false) {
+                    at.hide(&sha, status != Status::Approved, row.thumb.is_some()).await?;
+                    found = true;
+                }
+            }
+            if !found {
+                return Err("the file is missing from the storage".into());
             }
             let s = app.writer.run(move |w| meta::set_status(w, &sha, status, &by)).await?;
             b.note(s.ok_or("blob not found")?);
@@ -416,7 +441,7 @@ impl Blossom {
     pub async fn remove(&self, app: &Arc<App>, sha: &str, block: bool, by: &str) -> Result<bool, String> {
         let (app, sha, by) = (app.clone(), sha.to_string(), by.to_string());
         detached(async move {
-            let b = app.blossom.as_ref().unwrap();
+            let b = &app.blossom;
             let _lock = b.locks.take(&sha).await;
             let s = sha.clone();
             // owners who sign a new token right away aren't refused over a slow clock
@@ -441,6 +466,15 @@ impl Blossom {
         let mut v = app.store.kv_list::<meta::Block>("bblock");
         v.sort_by_key(|b| std::cmp::Reverse(b.1.at));
         v.into_iter().map(|(sha, b)| json!({ "sha256": sha, "reason": b.reason, "blockedBy": b.by, "createdAt": b.at })).collect()
+    }
+    /// Refuses a hash; a blob that's already here goes too. False when it was refused already.
+    pub async fn block(&self, app: &Arc<App>, sha: &str, reason: &str, by: &str) -> Result<bool, String> {
+        let (s, why, who) = (sha.to_string(), reason.to_string(), by.to_string());
+        let new = app.writer.run(move |w| meta::block(w, &s, &why, &who)).await?;
+        if meta::blob(&*app.store, sha).is_some() {
+            self.remove(app, sha, true, by).await?;
+        }
+        Ok(new)
     }
     pub async fn unblock(&self, app: &Arc<App>, sha: &str) -> Result<bool, String> {
         let _lock = self.locks.take(sha).await;
@@ -478,7 +512,7 @@ impl Blossom {
             return Ok(head(304, nothing()));
         }
         // the bucket's own address doesn't send our headers, so only for types that are safe without
-        if let Some(u) = self.s3.as_ref().filter(|_| !thumb && inline && cache.starts_with("public")).and_then(|s| s.public_url(sha)) {
+        if let Some(u) = self.places.load().redirect(sha).filter(|_| !thumb && inline && cache.starts_with("public")) {
             return Ok(with(head(307, nothing()), &[("location", &u), ("accept-ranges", "bytes")]));
         }
         let is_head = r.method == Method::HEAD;
@@ -626,7 +660,7 @@ async fn handle(app: &Arc<App>, r: &mut Req) -> R<Resp> {
             not_a_script(r)?;
             let b = visible(app, r, sha)?;
             let cache = if b.hidden() { "private, no-store" } else { "public, max-age=31536000, immutable" };
-            app.blossom.as_ref().unwrap().serve(app, r, sha, &b, thumb.is_some(), cache).await
+            app.blossom.serve(app, r, sha, &b, thumb.is_some(), cache).await
         }
         ("DELETE", _) if let Some(sha) = blob => delete(app, r, sha).await,
         ("GET" | "HEAD", _) if let Some(pk) = list => list_owned(app, r, pk).await,
@@ -635,7 +669,7 @@ async fn handle(app: &Arc<App>, r: &mut Req) -> R<Resp> {
 }
 
 fn check_auth(app: &App, r: &Req, verb: &str, sha: Option<&str>, need_x: bool) -> R<Option<auth::Auth>> {
-    auth::check(r.header("authorization"), verb, &app.blossom.as_ref().unwrap().domains, sha, need_x)
+    auth::check(r.header("authorization"), verb, &app.blossom.address.load().1, sha, need_x)
 }
 fn need_auth(app: &App, r: &Req, verb: &str, sha: Option<&str>, need_x: bool) -> R<auth::Auth> {
     check_auth(app, r, verb, sha, need_x)?.ok_or(E::new(401, "authorization required"))
@@ -744,7 +778,7 @@ fn room(app: &App, a: &auth::Auth) -> (u64, impl Fn() -> E + Send + Sync + use<>
 }
 
 async fn upload(app: &Arc<App>, r: &mut Req) -> R<Resp> {
-    let b = app.blossom.as_ref().unwrap();
+    let b = &app.blossom;
     b.ip_rate(app, r.ip)?;
     let sha = sha_header(r)?;
     let a = need_auth(app, r, "upload", sha.as_deref(), true)?;
@@ -765,7 +799,7 @@ async fn upload(app: &Arc<App>, r: &mut Req) -> R<Resp> {
     let _slot = b.slot(app, r.ip)?;
     let declared = r.header("content-type").map(String::from);
     let body = r.body.as_mut().ok_or(E::new(400, "empty body"))?;
-    let got = match b.receive(body, room, too_big, Duration::from_millis(app.cfg.blossom.upload_stall_ms)).await {
+    let got = match b.receive(body, room, too_big, Duration::from_millis(app.cfg().blossom.upload_stall_ms)).await {
         Err(e) => {
             // nothing more to wait for from a stalled client
             r.body.take_if(|_| e.status == 408);
@@ -788,8 +822,9 @@ async fn upload(app: &Arc<App>, r: &mut Req) -> R<Resp> {
 
 /// BUD-04: fetches a blob from another server.
 async fn mirror(app: &Arc<App>, r: &mut Req) -> R<Resp> {
-    let b = app.blossom.as_ref().unwrap();
-    let c = &app.cfg.blossom;
+    let b = &app.blossom;
+    let cfg = app.cfg();
+    let c = &cfg.blossom;
     b.ip_rate(app, r.ip)?;
     let a = need_auth(app, r, "upload", None, false)?;
     b.pubkey_rate(app, &a.pubkey)?;
@@ -837,7 +872,8 @@ async fn mirror(app: &Arc<App>, r: &mut Req) -> R<Resp> {
 
 /// Follows redirects itself, so every address on the way is checked.
 async fn fetch_remote(app: &App, url: &str) -> R<hyper::Response<Incoming>> {
-    let c = &app.cfg.blossom;
+    let cfg = app.cfg();
+    let c = &cfg.blossom;
     let mut url = parse_url(url).ok_or(E::new(400, "invalid mirror url"))?;
     for _ in 0..=5 {
         if !matches!(url.scheme_str(), Some("http" | "https")) {
@@ -949,7 +985,7 @@ fn inspect(got: &Got, i: &Ingest, root: &std::path::Path, list: &[String], strip
 
 /// From a received file to a stored blob: type rules, metadata, quota, thumbnail, bytes, record.
 async fn ingest(app: Arc<App>, got: Got, i: Ingest) -> R<Resp> {
-    let b = app.blossom.as_ref().unwrap();
+    let b = &app.blossom;
     let s = app.settings().blossom.clone();
     let (pk, signed, quota) = (hex(&i.pk), i.signed, quota(&app, &i.pk));
     let allowed = |k: &crate::store::Store, sha: &str| {
@@ -960,7 +996,7 @@ async fn ingest(app: Arc<App>, got: Got, i: Ingest) -> R<Resp> {
     };
     allowed(&app.store, &got.sha)?;
     let original = got.sha.clone();
-    let root = b.root.clone();
+    let root = b.tmp();
     let (got, kind) = blocking(move || {
         inspect(&got, &i, &root, &s.allowed_mime_types, s.strip_exif).map(|(kind, new)| (new.unwrap_or(got), kind))
     }).await??;
@@ -982,6 +1018,7 @@ async fn ingest(app: Arc<App>, got: Got, i: Ingest) -> R<Resp> {
         thumb = blocking(move || media::thumbnail(&got.temp.path, &kind)).await.ok().flatten();
     }
 
+    let _gate = b.gate.read().await;
     let _lock = b.locks.take(&sha).await;
     // a block or a deletion may have come in meanwhile
     allowed(&app.store, &sha)?;
@@ -1060,7 +1097,7 @@ async fn ingest(app: Arc<App>, got: Got, i: Ingest) -> R<Resp> {
 }
 
 async fn release(app: Arc<App>, sha: String, pk: Key32, at: u64, token: Option<(String, u64)>) -> Result<Release, String> {
-    let b = app.blossom.as_ref().unwrap();
+    let b = &app.blossom;
     let _lock = b.locks.take(&sha).await;
     let s = sha.clone();
     let r = app.writer.run(move |w| meta::release(w, &s, &pk, at, token)).await?;
@@ -1101,7 +1138,7 @@ async fn list_owned(app: &Arc<App>, r: &Req, pk: &str) -> R<Resp> {
     let (since, until, limit) = (int("since")?.unwrap_or(0), int("until")?, int("limit")?.unwrap_or(10_000).clamp(1, 10_000) as usize);
     let (app, pk) = (app.clone(), pk.to_string());
     let out = blocking(move || {
-        let b = app.blossom.as_ref().unwrap();
+        let b = &app.blossom;
         let mut out = String::from("[");
         meta::each_owned(&app.store, &pk, meta::Page { since, until, cursor: cursor.as_deref(), limit, all }, |sha, row, at| {
             if out.len() > 1 {

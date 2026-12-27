@@ -75,7 +75,7 @@ fn minute(app: &App) {
     app.rate.sweep();
     let m = app.metrics.minute(app.hub.conns.read().len());
     let flush = app.metrics.flush();
-    let keep = app.cfg.metrics_retention_days as u64 * 86400;
+    let keep = app.cfg().metrics_retention_days as u64 * 86400;
     let audit = app.settings().retention.audit_log_days as u64 * 86400;
     app.writer.submit(
         move |w| {
@@ -106,7 +106,8 @@ fn minute(app: &App) {
     );
 }
 
-pub async fn retention(app: &Arc<App>) {
+/// Applies the retention rules now. Returns how many events they removed.
+pub async fn retention(app: &Arc<App>) -> usize {
     let rules = app.settings().retention.rules.clone();
     let mut total = 0;
     for r in rules.iter().filter(|r| r.enabled) {
@@ -161,4 +162,5 @@ pub async fn retention(app: &Arc<App>) {
     if total > 0 {
         crate::log::info("retention", &format!("deleted {total} events"));
     }
+    total
 }

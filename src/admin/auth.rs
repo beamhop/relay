@@ -85,7 +85,7 @@ fn cookie<'a>(r: &'a Req, name: &str) -> Option<&'a str> {
     r.header("cookie")?.split(';').filter_map(|c| c.trim().split_once('=')).find(|c| c.0 == name).map(|c| c.1)
 }
 fn same_origin(app: &App, r: &Req) -> bool {
-    let origin = app.cfg.url();
+    let origin = app.cfg().url();
     let origin = origin.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
     r.header("x-requested-with") == Some("beamhop") || r.header("origin") == Some(&origin)
 }
@@ -131,7 +131,7 @@ pub fn still_valid(app: &App, me: &Me, need: &str) -> bool {
 // ------------------------------------------------------------------ sessions
 
 fn set_cookie(app: &App, resp: Resp, name: &str, value: &str, age: u64) -> Resp {
-    let secure = if app.cfg.url().starts_with("https://") { "; Secure" } else { "" };
+    let secure = if app.cfg().url().starts_with("https://") { "; Secure" } else { "" };
     let mut resp = resp;
     if let Ok(v) = format!("{name}={value}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={age}{secure}").parse() {
         resp.headers_mut().append("set-cookie", v);
@@ -300,12 +300,12 @@ pub async fn fresh(app: &App, me: &Me, body: &Value) -> R<()> {
 // ------------------------------------------------------------------ routes
 
 fn rp_id(app: &App) -> String {
-    let u = app.cfg.url();
+    let u = app.cfg().url();
     let h = u.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
     if h.starts_with('[') { h.into() } else { h.split(':').next().unwrap_or("").into() }
 }
 fn origin(app: &App) -> String {
-    app.cfg.url().splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
+    app.cfg().url().splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
 }
 
 /// Routes that work without a session; None when the path isn't one.
@@ -315,13 +315,13 @@ pub async fn public(app: &App, r: &Req, path: &str, body: &Value) -> Option<R<Re
         ("GET", "auth/challenge") => (|| {
             limit(app, "challenge", &ip, 60.0)?;
             let (c, exp) = challenge(app, "nostr");
-            Ok(json_reply(200, &json!({ "challenge": c, "expiresAt": exp, "url": format!("{}/admin/api/auth/nostr", app.cfg.url()) })))
+            Ok(json_reply(200, &json!({ "challenge": c, "expiresAt": exp, "url": format!("{}/admin/api/auth/nostr", app.cfg().url()) })))
         })(),
         ("POST", "auth/nostr") => async {
             limit(app, "login", &ip, 20.0)?;
             let ev = Ev::parse(&body["event"].to_string()).map_err(|e| bad(e.reason))?;
             let deny = |m: String| E(401, m, Some("invalid_credentials"));
-            crate::http::check_nip98(&ev, &format!("{}/admin/api/auth/nostr", app.cfg.url()), "POST", None).map_err(deny)?;
+            crate::http::check_nip98(&ev, &format!("{}/admin/api/auth/nostr", app.cfg().url()), "POST", None).map_err(deny)?;
             open_challenge(app, "nostr", ev.tags.find("challenge").unwrap_or(""))?;
             sign_in(app, r, ev.pubkey, "nostr").await
         }.await,

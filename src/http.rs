@@ -131,7 +131,7 @@ pub fn nip98(app: &App, r: &Req, body: &[u8]) -> Option<Result<Key32, String>> {
         let raw = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "malformed authorization header")?;
         let ev = std::str::from_utf8(&raw).ok().and_then(|s| Ev::parse(s).ok()).ok_or("malformed authorization event")?;
         let q = if r.query.is_empty() { String::new() } else { format!("?{}", r.query) };
-        let url = format!("{}{}{q}", app.cfg.url(), r.path);
+        let url = format!("{}{}{q}", app.cfg().url(), r.path);
         check_nip98(&ev, &url, r.method.as_str(), Some(body))?;
         Ok(ev.pubkey)
     })())
@@ -233,12 +233,12 @@ pub async fn run(app: Arc<App>, l: TcpListener) {
 fn client_ip(app: &App, h: &HeaderMap, peer: IpAddr) -> (IpAddr, bool) {
     let peer = canonical(peer);
     let forwarded = h.contains_key("x-forwarded-for") || h.contains_key("x-real-ip") || h.contains_key("forwarded");
-    let local = peer.is_loopback() && !forwarded && !app.cfg.trust_proxy;
-    if !app.cfg.trust_proxy || !app.cfg.trusted_proxies.iter().any(|n| n.contains(&peer)) {
+    let local = peer.is_loopback() && !forwarded && !app.cfg().trust_proxy;
+    if !app.cfg().trust_proxy || !app.cfg().trusted_proxies.iter().any(|n| n.contains(&peer)) {
         return (peer, local);
     }
     // the rightmost entry is the one our proxy appended; the rest is whatever the client claims
-    let name = app.cfg.proxy_ip_header.to_ascii_lowercase();
+    let name = app.cfg().proxy_ip_header.to_ascii_lowercase();
     let last = h.get_all(&name).iter().next_back().and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next());
     let ip = last.or_else(|| if h.contains_key(&name) { None } else { h.get("x-real-ip")?.to_str().ok() }).and_then(|v| v.trim().parse().ok());
     (ip.map_or(peer, canonical), local)
@@ -320,7 +320,7 @@ async fn route(app: Arc<App>, r: Req) -> Resp {
             if r.method == Method::OPTIONS {
                 return cors(empty(204));
             }
-            if r.method == Method::POST && r.header("content-type").is_some_and(|c| c.starts_with("application/nostr+json+rpc")) && app.cfg.admin {
+            if r.method == Method::POST && r.header("content-type").is_some_and(|c| c.starts_with("application/nostr+json+rpc")) && app.cfg().admin {
                 return cors(crate::admin::nip86(app, r).await);
             }
             if !get {
@@ -339,7 +339,7 @@ async fn route(app: Arc<App>, r: Req) -> Resp {
             json_reply(if ok { 200 } else { 503 }, &json!({ "status": status, "version": VERSION, "uptimeSec": app.metrics.started.elapsed().as_secs(), "dbMs": t0.elapsed().as_millis() as u64 }))
         }
         "/health/live" if get => json_reply(200, &json!({ "status": "ok" })),
-        "/metrics" if get && app.cfg.prometheus => prometheus(&app, &r),
+        "/metrics" if get && app.cfg().prometheus => prometheus(&app, &r),
         "/.well-known/nostr.json" => {
             if r.method == Method::OPTIONS { cors(empty(204)) } else { cors(nip05(&app, &r)) }
         }
@@ -350,19 +350,17 @@ async fn route(app: Arc<App>, r: Req) -> Resp {
             _ => reply(405, "text/plain", "method not allowed"),
         },
         p if p.starts_with("/invite/") && get => invite_page(&app, &unescape(&p[8..])),
-        p if (p == "/admin" || p.starts_with("/admin/")) && app.cfg.admin => crate::admin::route(app, r).await,
+        p if (p == "/admin" || p.starts_with("/admin/")) && app.cfg().admin => crate::admin::route(app, r).await,
         p if p.starts_with("/plugins/") => crate::plugins::route(app, r).await,
-        _ => match &app.blossom {
-            Some(_) => crate::blossom::route(app.clone(), r).await,
-            None => reply(404, "text/plain", "not found"),
-        },
+        _ if app.cfg().blossom.enabled => crate::blossom::route(app, r).await,
+        _ => reply(404, "text/plain", "not found"),
     }
 }
 
 pub fn nips(app: &App) -> Vec<u16> {
     let s = app.settings();
     [1, 4, 5, 9, 11, 13, 17, 29, 40, 42, 45, 50, 56, 59, 62, 70, 77, 86, 98].into_iter()
-        .filter(|n| match n { 5 => s.nip05.enabled, 29 => s.groups.enabled, 50 => s.search.enabled, 86 | 98 => app.cfg.admin, _ => true })
+        .filter(|n| match n { 5 => s.nip05.enabled, 29 => s.groups.enabled, 50 => s.search.enabled, 86 | 98 => app.cfg().admin, _ => true })
         .collect()
 }
 pub fn nip11(app: &App) -> Value {
@@ -405,7 +403,7 @@ fn nip05(app: &App, r: &Req) -> Resp {
     }
     let domain = host_of(&s.nip05.domain);
     if !domain.is_empty() {
-        let ok = [domain, host_of(&app.cfg.url())];
+        let ok = [domain, host_of(&app.cfg().url())];
         let hosts = [r.header("host"), r.header("x-forwarded-host").and_then(|h| h.split(',').next())];
         if !hosts.iter().flatten().any(|h| ok.contains(&host_of(h))) {
             return no("NIP-05 is not served for this host");
@@ -419,14 +417,14 @@ fn nip05(app: &App, r: &Req) -> Resp {
     if let Some(p) = Some(&name).filter(|n| !n.is_empty() && *n != "_").and_then(|n| app.users.by_nip05(n)) {
         names.insert(name, hex(&p).into());
     }
-    let mut urls = vec![app.cfg.ws_url()];
+    let mut urls = vec![app.cfg().ws_url()];
     urls.extend(s.nip05.relays.iter().filter(|u| **u != urls[0]).cloned().collect::<Vec<_>>());
     let relays: serde_json::Map<_, _> = names.values().map(|p| (p.as_str().unwrap().to_string(), json!(urls))).collect();
     json_reply(200, &json!({ "names": names, "relays": relays }))
 }
 
 fn prometheus(app: &App, r: &Req) -> Resp {
-    let ok = match &app.cfg.metrics_token {
+    let ok = match &app.cfg().metrics_token {
         Some(t) => r.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).is_some_and(|a| crate::util::ct_eq(a.as_bytes(), t.as_bytes())),
         None => r.local,
     };
@@ -484,7 +482,7 @@ fn landing(app: &App) -> Resp {
     if !i.icon.is_empty() {
         b += &format!("<img src=\"{}\" alt=\"\">", escape(&i.icon));
     }
-    b += &format!("<h1>{}</h1><p>{}</p><p>Add this relay to your Nostr client:<br><code>{}</code></p>", escape(&i.name), escape(&i.description), escape(&app.cfg.ws_url()));
+    b += &format!("<h1>{}</h1><p>{}</p><p>Add this relay to your Nostr client:<br><code>{}</code></p>", escape(&i.name), escape(&i.description), escape(&app.cfg().ws_url()));
     let mut links = vec![];
     if !i.posting_policy.is_empty() {
         links.push(format!("<a href=\"{}\">Posting policy</a>", escape(&i.posting_policy)));
@@ -492,7 +490,7 @@ fn landing(app: &App) -> Resp {
     if !i.terms_of_service.is_empty() {
         links.push(format!("<a href=\"{}\">Terms of service</a>", escape(&i.terms_of_service)));
     }
-    if app.cfg.admin {
+    if app.cfg().admin {
         links.push("<a href=\"/admin/\">Admin panel</a>".into());
     }
     b += &format!("<p>{}</p>", links.join(" · "));
@@ -565,6 +563,6 @@ fn invite_page(app: &App, code: &str) -> Resp {
         return reply(404, "text/plain", "not found");
     }
     let name = escape(&app.settings().info.name);
-    let b = format!("<h1>Join {name}</h1><p>You've been invited to publish to <code>{}</code>.</p><p>Invite code: <code>{}</code></p><p><button id=\"go\" data-url=\"{}/invite/redeem\">Join with Nostr extension</button></p><p id=\"msg\" role=\"status\"></p>", escape(&app.cfg.ws_url()), escape(code), escape(&app.cfg.url()));
+    let b = format!("<h1>Join {name}</h1><p>You've been invited to publish to <code>{}</code>.</p><p>Invite code: <code>{}</code></p><p><button id=\"go\" data-url=\"{}/invite/redeem\">Join with Nostr extension</button></p><p id=\"msg\" role=\"status\"></p>", escape(&app.cfg().ws_url()), escape(code), escape(&app.cfg().url()));
     with(page(&format!("Join {name}"), &b, INVITE_JS), &[("cache-control", "no-store")])
 }

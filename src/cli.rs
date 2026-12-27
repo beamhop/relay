@@ -21,6 +21,7 @@ const HELP: &str = "beamhop - Nostr relay, Blossom media server and admin panel
   beamhop admin password <npub|hex>     set a password (read from stdin)
   beamhop user ban|unban <npub|hex> [--reason text]
   beamhop settings ['<json>']           show the runtime settings, or change some
+  beamhop server reset                  undo the server settings made in the admin panel
   beamhop export [--filter '<json>']    write events as JSON lines to stdout
   beamhop import [--skip-policies]      read events as JSON lines from stdin
   beamhop compact <folder>              write a compacted copy of the database
@@ -181,6 +182,14 @@ fn run() -> Result<(), String> {
                 let v = serde_json::from_str(patch).map_err(|e| format!("not JSON: {e}"))?;
                 app.update_settings(&v).await?;
             }
+            ["server", "reset"] => {
+                let old = app.store.kv_get::<crate::server::StorageState>("server", "storage");
+                app.writer.run(|w| w.kv_del("server", "config")).await?;
+                println!("server settings are as configured again");
+                if old.is_some() {
+                    println!("storage was left alone, as files would get lost; change it on the Storage page");
+                }
+            }
             ["export"] => {
                 let f = match opt("--filter") {
                     Some(s) => {
@@ -274,10 +283,10 @@ async fn start(cfg: Config) -> Result<(), String> {
     crate::admin::start(&app);
     crate::blossom::start(&app);
     crate::plugins::start(&app);
-    if app.cfg.admin && app.users.owners().is_empty() && !app.users.all().iter().any(|u| u.1.role == Some(Role::Owner)) {
+    if app.cfg().admin && app.users.owners().is_empty() && !app.users.all().iter().any(|u| u.1.role == Some(Role::Owner)) {
         crate::log::warn("admin", "no owner yet: set BEAMHOP_OWNERS=npub1... or run `beamhop admin add npub1... --role owner`");
     }
-    crate::log::info("server", &format!("beamhop {VERSION} listening on {addr} as {} ({} events, relay key {})", app.cfg.ws_url(), app.store.len(), &hex(&app.pubkey)[..8]));
+    crate::log::info("server", &format!("beamhop {VERSION} listening on {addr} as {} ({} events, relay key {})", app.cfg().ws_url(), app.store.len(), &hex(&app.pubkey)[..8]));
     let server = tokio::spawn(crate::http::run(app.clone(), listener));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     tokio::select! {

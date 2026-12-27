@@ -4,6 +4,7 @@ mod auth;
 mod nip86;
 mod push;
 mod reports;
+mod server;
 mod stream;
 mod webauthn;
 
@@ -92,7 +93,7 @@ pub struct Admin {
 }
 
 impl Admin {
-    pub fn new(cfg: &crate::config::Config, store: &Store, writer: &Writer) -> Result<Admin, String> {
+    pub fn new(store: &Store, writer: &Writer) -> Result<Admin, String> {
         let get = |name: &'static str, make: &dyn Fn() -> Vec<u8>| -> Result<Vec<u8>, String> {
             if let Some(v) = store.kv_get::<String>("admin", name).and_then(|s| crate::util::unhex_vec(&s)) {
                 return Ok(v);
@@ -109,7 +110,7 @@ impl Admin {
             secret: secret.try_into().map_err(|_| "bad admin key in the database")?,
             sessions: RwLock::new(store.kv_list::<Session>("session").into_iter().filter(|s| s.1.expires_at > t).collect()),
             used: Default::default(), pending: Default::default(), hashing: tokio::sync::Semaphore::new(1), streams: Default::default(),
-            push: push::Push::new(&vapid, cfg)?, seq: 0.into(),
+            push: push::Push::new(&vapid)?, seq: 0.into(),
         })
     }
 }
@@ -236,12 +237,14 @@ pub async fn route(app: Arc<App>, mut r: Req) -> Resp {
 }
 
 pub fn start(app: &Arc<App>) {
+    server::sweep(app, std::time::Duration::ZERO);
     push::start(app);
     let a = app.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             auth::sweep(&a);
+            server::sweep(&a, std::time::Duration::from_secs(3600));
         }
     });
 }

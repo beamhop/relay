@@ -66,7 +66,10 @@ pub enum Notice {
 }
 
 pub struct App {
-    pub cfg: Config,
+    /// what the configuration file, variables and flags say
+    pub base: Config,
+    /// the same with the panel's changes
+    cfg: ArcSwap<Config>,
     pub store: Arc<Store>,
     pub writer: Writer,
     pub pool: Arc<Pool>,
@@ -82,7 +85,7 @@ pub struct App {
     pub key: Keypair,
     pub pubkey: Key32,
     pub notices: tokio::sync::broadcast::Sender<Notice>,
-    pub blossom: Option<crate::blossom::Blossom>,
+    pub blossom: crate::blossom::Blossom,
     pub admin: crate::admin::Admin,
     pub geo: crate::geo::Geo,
     /// recently relayed ephemeral events, so replays aren't delivered twice
@@ -102,7 +105,8 @@ type Answer = Box<dyn FnOnce(bool, String) + Send>;
 
 impl App {
     pub fn open(cfg: Config, rt: tokio::runtime::Handle) -> Result<(Arc<App>, std::thread::JoinHandle<()>), String> {
-        let err = |e: heed::Error| format!("cannot open the database in {}: {e}", cfg.data_dir.display());
+        let dir = cfg.data_dir.display().to_string();
+        let err = |e: heed::Error| format!("cannot open the database in {dir}: {e}");
         let store = Arc::new(Store::open(&cfg.data_dir.join("db"), cfg.db_max_gib.clamp(1, 1 << 16) << 30).map_err(err)?);
         let settings = match store.kv_get::<serde_json::Value>("settings", "runtime") {
             Some(v) => Settings::default().patched(&v).map_err(|e| format!("stored settings are invalid: {e}"))?,
@@ -117,6 +121,12 @@ impl App {
                 k
             }
         };
+        let base = cfg;
+        let cfg = crate::server::Overrides::load(&store).apply(&base).unwrap_or_else(|e| {
+            crate::log::error("server", &format!("settings from the panel ignored: {e}"));
+            base.clone()
+        });
+        crate::log::init(&cfg.log_level, cfg.log_format == "json");
         let key = Keypair::from_seckey_byte_array(secp256k1::SECP256K1, secret).map_err(|_| "relaySecretKey is not a valid key")?;
         let pubkey = key.x_only_public_key().0.serialize();
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -128,16 +138,24 @@ impl App {
             policy: ArcSwap::from_pointee(Policy::new(&settings.moderation)),
             settings: ArcSwap::from_pointee(settings),
             ip_rules: ArcSwap::from_pointee(IpRules::new(&rules)),
-            blossom: if cfg.blossom.enabled { Some(crate::blossom::Blossom::new(&cfg)?) } else { None },
-            admin: crate::admin::Admin::new(&cfg, &store, &writer)?,
+            blossom: crate::blossom::Blossom::new(&cfg, store.kv_get("server", "storage").unwrap_or_default())?,
+            admin: crate::admin::Admin::new(&store, &writer)?,
             plugins: Plugins::new(&cfg, &store)?,
-            geo: crate::geo::Geo::open(cfg.geoip_db.as_deref()),
+            geo: crate::geo::Geo::open(&cfg),
             hub: Hub::default(), rate: Default::default(), metrics: Metrics::new(), key, pubkey, notices: tokio::sync::broadcast::channel(256).0,
-            ephemeral: Default::default(), neg_items: 0.into(), stopping: false.into(), cfg, store, writer, pool, rt,
+            ephemeral: Default::default(), neg_items: 0.into(), stopping: false.into(), cfg: ArcSwap::from_pointee(cfg), base, store, writer, pool, rt,
         };
         Ok((Arc::new(app), handle))
     }
 
+    pub fn cfg(&self) -> Arc<Config> {
+        self.cfg.load_full()
+    }
+    pub fn set_cfg(&self, c: Config) {
+        crate::log::init(&c.log_level, c.log_format == "json");
+        self.blossom.set_url(&c.url());
+        self.cfg.store(Arc::new(c));
+    }
     pub fn settings(&self) -> arc_swap::Guard<Arc<Settings>> {
         self.settings.load()
     }
@@ -261,7 +279,7 @@ impl App {
         }
         // NIP-62 requests to this relay and NIP-09 deletions work whatever the author's standing
         let vanish = ev.kind == 62;
-        if vanish && !ev.tags.values("relay").any(|r| r == "ALL_RELAYS" || same_relay_url(r, &self.cfg.ws_url())) {
+        if vanish && !ev.tags.values("relay").any(|r| r == "ALL_RELAYS" || same_relay_url(r, &self.cfg().ws_url())) {
             no!("invalid: request to vanish is not addressed to this relay");
         }
         let cleanup = vanish || ev.kind == 5;
