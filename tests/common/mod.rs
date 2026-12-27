@@ -27,6 +27,14 @@ pub fn pk(k: &Keypair) -> String {
 }
 pub const OWNER: u8 = 200;
 
+/// A process being started holds copies of this one's sockets for a moment. If a port was just being tried out, it would
+/// look taken, and connections to it would end nowhere. So the two never happen at once.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn spawn(c: &mut Command) -> Child {
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    c.spawn().unwrap()
+}
+
 impl Relay {
     pub async fn start() -> Relay {
         Self::with(&[]).await
@@ -37,6 +45,7 @@ impl Relay {
         let port = loop {
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let p = 12_000 + (std::process::id() as u16 % 180) * 100 + n % 100;
+            let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
             if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
                 break p;
             }
@@ -68,7 +77,7 @@ impl Relay {
         c.env_clear().current_dir(&self.dir).env("BEAMHOP_HOST", "127.0.0.1").env("BEAMHOP_PORT", self.port.to_string())
             .env("BEAMHOP_PUBLIC_URL", self.http("")).env("BEAMHOP_DATA_DIR", self.dir.join("data")).env("BEAMHOP_OWNERS", pk(&self.owner))
             .env("BEAMHOP_LOG_LEVEL", "error").envs(self.env.iter().cloned()).stdin(Stdio::null());
-        self.child = Some(c.spawn().unwrap());
+        self.child = Some(spawn(&mut c));
         for _ in 0..200 {
             if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
                 return;
@@ -100,7 +109,7 @@ impl Relay {
     }
     pub fn signal(&mut self, sig: &str) -> std::process::ExitStatus {
         let mut c = self.child.take().unwrap();
-        Command::new("kill").args([sig, &c.id().to_string()]).status().unwrap();
+        spawn(Command::new("kill").args([sig, &c.id().to_string()])).wait().unwrap();
         c.wait().unwrap()
     }
     pub fn pid(&self) -> u32 {
@@ -109,9 +118,9 @@ impl Relay {
     /// Runs a CLI command on this relay's data (the server must be stopped).
     pub fn cli(&self, args: &[&str], stdin: &str) -> (bool, String) {
         use std::io::Write;
-        let mut c = Command::new(env!("CARGO_BIN_EXE_beamhop")).args(args).env_clear().current_dir(&self.dir)
+        let mut c = spawn(Command::new(env!("CARGO_BIN_EXE_beamhop")).args(args).env_clear().current_dir(&self.dir)
             .env("BEAMHOP_DATA_DIR", self.dir.join("data")).env("BEAMHOP_PUBLIC_URL", self.http("")).env("BEAMHOP_OWNERS", pk(&self.owner))
-            .envs(self.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            .envs(self.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
         c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         let o = c.wait_with_output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
