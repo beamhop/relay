@@ -1,6 +1,7 @@
 <script lang="ts">
   import Empty from "../components/Empty.svelte";
   import Failed from "../components/Failed.svelte";
+  import GroupDialog from "../components/GroupDialog.svelte";
   import GroupTags from "../components/GroupTags.svelte";
   import Avatar from "../components/Avatar.svelte";
   import Loading from "../components/Loading.svelte";
@@ -8,16 +9,18 @@
   import { date, num } from "../lib/format";
   import { groupKey } from "../lib/groups";
   import { href } from "../lib/router.svelte";
+  import { session } from "../lib/session.svelte";
   import type { Group } from "../lib/types";
   import { query } from "../lib/ui.svelte";
 
   const groups = query(["groups"], () => items<Group>("/groups"));
   let find = $state("");
+  let creating = $state(false);
   const list = $derived((groups.data ?? []).filter((g) => `${g.name} ${g.id} ${g.about}`.toLowerCase().includes(find.toLowerCase())).sort((a, b) => b.members - a.members));
 </script>
 
 <div class="page">
-  <h1>Groups</h1>
+  <div class="head"><h1>Groups</h1>{#if session.can("groups.manage")}<button type="button" class="btn" onclick={() => (creating = true)}>New group</button>{/if}</div>
   {#if groups.error && !groups.data}<Failed error={groups.error} retry={groups.reload} />
   {:else if !groups.data}<Loading />
   {:else if !groups.data.length}<Empty title="No groups" text="Groups people create with a NIP-29 client show up here." />
@@ -37,6 +40,7 @@
     </ul>
   {/if}
 </div>
+{#if creating}<GroupDialog onclose={() => (creating = false)} />{/if}
 
 <style>
   .search { max-width: 340px; }

@@ -148,6 +148,9 @@ impl Plugins {
         if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
             return Err("a plugin's name can use a-z, 0-9, - and _".into());
         }
+        if !wasm.starts_with(b"\0asm") && !wasm.trim_ascii_start().starts_with(b"(") {
+            return Err("this isn't a WebAssembly (.wasm) file".into());
+        }
         let dir = self.dirs[1].clone().ok_or("no plugin folder")?;
         let (to, tmp) = (dir.join(format!("{name}.wasm")), dir.join(format!("{name}.new")));
         let on = self.active.load().iter().any(|p| p.name == name);

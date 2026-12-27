@@ -14,11 +14,11 @@
   import { API, del, enc, failure, items, post, request } from "../lib/api";
   import { deleteEvents } from "../lib/events";
   import { ago, bytes, date, dateTime, num } from "../lib/format";
-  import { emptyFilter, kindName, parseFilters, shortHex, shortNpub } from "../lib/nostr";
+  import { emptyFilter, kindName, parseFilters, shortHex, shortNpub, parseEventId } from "../lib/nostr";
   import { router } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
   import type { EventBan, EventView, Filter, ImportResult } from "../lib/types";
-  import { Action, message, pages, query, refresh, selection, toast } from "../lib/ui.svelte";
+  import { Action, ask, message, pages, query, refresh, selection, toast } from "../lib/ui.svelte";
 
   const PAGE = 50;
   const can = session.can;
@@ -100,6 +100,13 @@
     if (progress !== null) xhr?.abort();
     [importing, file, progress, result, problem, bypass] = [false, undefined, null, undefined, "", false];
   };
+  async function banId() {
+    const a = await ask({ title: "Ban an event id", text: "Deletes the event if it’s stored, and refuses it from now on.", confirm: "Ban", danger: true, input: { label: "Event id", placeholder: "note1…, nevent1… or hex", required: true } });
+    if (!a) return;
+    const id = parseEventId(a.input);
+    if (!id) return toast("bad", "That isn’t an event id");
+    await act.run(() => post("/events/bans", { id }), { done: "Event banned", keys: ["bans", "events"] });
+  }
 </script>
 
 <div class="page">
@@ -116,7 +123,7 @@
   </div>
 
   {#if tab === "bans"}
-    <p class="dim">Events with these ids are refused if someone publishes them again. Lifting a ban doesn’t bring the event back.</p>
+    <div class="row wrap"><p class="dim grow">Events with these ids are refused if someone publishes them again. Lifting a ban doesn’t bring the event back.</p>{#if can("content.delete")}<button type="button" class="btn sm" disabled={act.busy} onclick={banId}>Ban an id…</button>{/if}</div>
     {#if bans.error}<Failed error={bans.error} retry={bans.reload} />
     {:else if !bans.data}<Loading />
     {:else if !bans.data.length}<Empty title="No banned event ids" />

@@ -63,7 +63,7 @@ try {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.locator("#main h1").first().waitFor({ state: "attached" });
 
-    for (const p of ["", "live", "live?tab=connections", "reports", "content", "content?tab=bans", "media", "groups", "users", "invites", "ip-rules", "admins", "plugins", "audit", "system", "account"]) await visit(p.replace(/\W+/g, "-") || "dashboard", `/${p}`);
+    for (const p of ["", "live", "live?tab=connections", "reports", "content", "content?tab=bans", "media", "groups", "users", "invites", "ip-rules", "admins", "storage", "server", "plugins", "audit", "system", "account"]) await visit(p.replace(/\W+/g, "-") || "dashboard", `/${p}`);
     for (const s of ["info", "access", "limits", "moderation", "retention", "nip05", "groups", "search", "blossom"]) await visit(`settings-${s}`, `/settings/${s}`);
     // one page of each kind that lists link to
     for (const [name, list, link] of [["user", "/users", '.item a[href*="/users/"]'], ["group", "/groups", 'a[href*="/groups/"]'], ["plugin", "/plugins", 'a[href*="/plugins/"]']]) {

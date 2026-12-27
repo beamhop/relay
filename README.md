@@ -45,8 +45,12 @@ relay.example.com {
 
 ## Configure it
 
-Most settings (limits, access, content rules, media, retention) are changed live in the panel. What is needed to start
-comes from `beamhop.config.json`, then environment variables, then flags:
+Everything except what's needed to start is changed live in the panel: limits, access, content rules and retention under
+Settings, where uploads are kept (a folder or an S3 bucket, with files moved over while the relay runs) under Storage,
+and the public address, proxy, metrics, log, location database and backups under Server.
+
+The first values come from `beamhop.config.json`, then environment variables, then flags. What an owner changes in the
+panel wins over them; `beamhop server reset`, with the relay stopped, undoes the Server page if it locked you out.
 
 | Variable | In the file | Default |
 | --- | --- | --- |
@@ -79,6 +83,7 @@ beamhop user ban npub1... --reason spam
 beamhop settings '{"limits":{"maxLimit":1000}}'
 beamhop export > events.jsonl
 beamhop import < events.jsonl
+beamhop server reset                       # server settings as configured again, with the relay stopped
 beamhop compact backup/                    # a compacted copy of the database; safe while the relay runs
 ```
 

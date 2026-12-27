@@ -56,6 +56,18 @@ export const post = <T = unknown>(path: string, body: unknown = {}) => json<T>("
 export const put = <T = unknown>(path: string, body: unknown = {}) => json<T>("PUT", path, body);
 export const patch = <T = unknown>(path: string, body: unknown = {}) => json<T>("PATCH", path, body);
 export const del = <T = unknown>(path: string, body?: unknown) => json<T>("DELETE", path, body);
+/** Sends a file as it is. */
+export async function upload<T = unknown>(path: string, file: Blob): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(API + path, { method: "PUT", credentials: "same-origin", headers: { Accept: "application/json", "X-Requested-With": "beamhop", "Content-Type": "application/octet-stream" }, body: file });
+  } catch {
+    throw new ApiError(0, "The upload broke off. Check your connection.");
+  }
+  const text = await res.text();
+  if (!res.ok) throw failure(res.status, text, path);
+  return JSON.parse(text) as T;
+}
 export const enc = encodeURIComponent;
 
 /** A blob whatever its moderation status, through the session (the public URL hides pending and blocked ones). */

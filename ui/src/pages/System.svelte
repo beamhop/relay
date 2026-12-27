@@ -47,7 +47,7 @@
       <section class="stack">
         <h2>Features</h2>
         <ul class="stack feats">
-          {#each [["Media server", s.blossomEnabled, "Turned off in the configuration"], ["Search", s.searchEnabled, "Turned off in the settings"], ["Countries of clients", s.geoipEnabled, "No location database configured"], ["Push notifications", s.pushEnabled, "Turned off in the configuration"]] as const as [name, on, why]}
+          {#each [["Media server", s.blossomEnabled, "Turned off under Storage"], ["Search", s.searchEnabled, "Turned off in the settings"], ["Countries of clients", s.geoipEnabled, "No location database, add one under Server"], ["Push notifications", s.pushEnabled, "Not available"]] as const as [name, on, why]}
             <li class="row top"><span class={on ? "ok" : "dim"}><Icon name={on ? "check" : "minus"} /></span><span>{name}{#if !on}<br /><span class="hint">{why}</span>{/if}</span></li>
           {/each}
         </ul>

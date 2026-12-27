@@ -8,7 +8,7 @@
   import { del, enc, get, items, post } from "../lib/api";
   import { ago, bytes, dateTime, num, plural } from "../lib/format";
   import { nameOf, parsePubkey, shortNpub } from "../lib/nostr";
-  import { router } from "../lib/router.svelte";
+  import { href, router } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
   import type { Blob, BlockedBlob, MediaStats, Paged } from "../lib/types";
   import { Action, ask, offsetPage, pages, query, selection, toast } from "../lib/ui.svelte";
@@ -38,6 +38,11 @@
     toast(failed.length ? "warn" : "ok", `${plural(ok, "file")} ${{ approve: "approved", block: "blocked", delete: "deleted" }[action]}`, { text: failed.length ? `${failed.length} failed: ${failed[0].error}` : undefined });
     picked.clear();
   }
+  let hash = $state("");
+  async function blockHash() {
+    const sha256 = hash.trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(sha256) && (await act.run(() => post("/media/blocklist", { sha256 }), { done: "File blocked", keys: ["media"] }))) hash = "";
+  }
   function owner(el: HTMLInputElement) {
     const pk = parsePubkey(el.value);
     ownerBad = !!el.value.trim() && !pk;
@@ -51,7 +56,7 @@
     {#if mod}<button type="button" class="btn" onclick={() => (blocked = true)}>Blocked files</button>{/if}
   </div>
   {#if session.system && !session.system.blossomEnabled}
-    <p class="note">The media server is turned off in the relay’s configuration.</p>
+    <p class="note">The media server is turned off{#if session.can("admins.manage")}; turn it on under <a href={href("/storage")}>Storage</a>{/if}.</p>
   {/if}
   {#if stats.data}
     <div class="stack">
@@ -81,7 +86,8 @@
   </SelectBar>
 </div>
 {#if blocked}
-  <Dialog title="Blocked files" text="These can’t be uploaded again." onclose={() => (blocked = false)}>
+  <Dialog title="Blocked files" text="These can’t be uploaded again." onclose={() => (blocked = false)} onsubmit={blockHash}>
+    <div class="row"><input class="input grow mono" aria-label="SHA-256 hash to block" placeholder="SHA-256 hash of a file" autocapitalize="off" autocomplete="off" spellcheck="false" bind:value={hash} /><button class="btn sm" disabled={act.busy || !/^[0-9a-f]{64}$/i.test(hash.trim())}>Block</button></div>
     {#if blocklist.error}<Failed error={blocklist.error} retry={blocklist.reload} />
     {:else if !blocklist.data}<Loading rows={3} />
     {:else if !blocklist.data.length}<p class="dim">No files are blocked.</p>

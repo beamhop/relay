@@ -43,6 +43,8 @@ pub fn open(app: &Arc<App>, me: Me, r: &Req) -> R<Resp> {
         let frame = |name: &str, v: &Value| Bytes::from(format!("event: {name}\ndata: {v}\n\n"));
         loop {
             tokio::select! {
+                // the panel was closed
+                _ = tx.closed() => return,
                 _ = tick.tick() => {
                     // signed out, demoted or shutting down
                     if !auth::still_valid(&app, &me, "dashboard.view") || app.stopping.load(Relaxed) {

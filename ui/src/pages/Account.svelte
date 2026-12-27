@@ -101,6 +101,11 @@
     if (r) sub = r.value;
     else topics = old;
   }
+  const testPush = () => act.run(async () => {
+    const r = await post<{ sent: number; devices: number; error: string | null }>("/push/test");
+    if (r.sent < r.devices) throw new Error(`${r.devices - r.sent} of your ${plural(r.devices, "device")} couldn’t be reached: ${r.error}`);
+    return r;
+  }, { done: "Sent to all your devices" });
   const flip = (t: Topic, on: boolean) => {
     const base = sub ? topics : [];
     return push(on ? [...base, t] : base.filter((x) => x !== t));
@@ -154,6 +159,7 @@
       {:else}
         <label class="toggle"><span>New reports<br /><span class="hint">At most one a minute; the rest are added up.</span></span><input class="switch" type="checkbox" role="switch" checked={!!sub && topics.includes("reports")} disabled={sub === undefined || act.busy} onchange={(e) => { const el = e.currentTarget; void flip("reports", el.checked).then(() => (el.checked = !!sub && topics.includes("reports"))); }} /></label>
         <label class="toggle"><span>Problems with the relay<br /><span class="hint">Many refused events, high memory use, automatic bans and word filter reports.</span></span><input class="switch" type="checkbox" role="switch" checked={!!sub && topics.includes("alerts")} disabled={sub === undefined || act.busy} onchange={(e) => { const el = e.currentTarget; void flip("alerts", el.checked).then(() => (el.checked = !!sub && topics.includes("alerts"))); }} /></label>
+        {#if sub}<div><button type="button" class="btn sm" disabled={act.busy} onclick={testPush}>Send a test</button></div>{/if}
       {/if}
       {#if session.install}<div><button type="button" class="btn" onclick={async () => { await session.install?.prompt(); session.install = null; }}>Install as an app</button></div>{/if}
     </section>

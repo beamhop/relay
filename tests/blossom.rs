@@ -323,7 +323,7 @@ async fn limits() {
     // nor does a killed server, once it starts again
     std::fs::write(r.dir.join("data/blobs/tmp/left"), b"x").unwrap();
     set(&mut r, json!({}), json!({ "uploadsPerMinutePerPubkey": 2 })).await;
-    assert_eq!(files(&r).len(), before);
+    until("what the killed server left is removed", || files(&r).len() == before).await;
     for want in [413, 413, 429] {
         assert_eq!(put(&r, &u, &blob(300_001), "").await.status, want);
     }

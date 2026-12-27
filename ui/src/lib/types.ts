@@ -81,7 +81,7 @@ export interface Group {
 }
 export interface Invite { code: string; createdBy: string; createdAt: number; maxUses: number; uses: number; expiresAt: number | null; note: string; url: string }
 export interface IpRule { cidr: string; action: "block" | "allow"; reason: string; createdAt: number }
-export interface Plugin { name: string; version: string; description: string; enabled: boolean; status: "running" | "disabled" | "error"; error?: string; settingsSchema?: JsonSchema }
+export interface Plugin { name: string; version: string; description: string; enabled: boolean; status: "running" | "disabled" | "error"; error?: string; settingsSchema?: JsonSchema; uploaded?: boolean }
 export interface AuditEntry { id: number; at: number; actor: string; action: string; target: string | null; details: Record<string, unknown>; ip: string | null }
 
 export interface WordFilter { id: string; pattern: string; isRegex: boolean; kinds: number[]; action: "reject" | "shadow" | "report"; enabled: boolean }
@@ -94,3 +94,19 @@ export interface JsonSchema {
   enum?: unknown[]; const?: unknown; default?: unknown; anyOf?: JsonSchema[]; oneOf?: JsonSchema[]; format?: string; minimum?: number; maximum?: number;
   maxLength?: number; writeOnly?: boolean; $ref?: string; $defs?: Record<string, JsonSchema>; definitions?: Record<string, JsonSchema>;
 }
+
+export interface DiskStorage { kind: "disk"; path: string }
+export interface S3Storage { kind: "s3"; endpoint: string; region: string; bucket: string; accessKeyId: string; secretAccessKey?: string; secretSet?: boolean; publicUrl: string | null }
+export type Storage = DiskStorage | S3Storage;
+export interface StorageView {
+  enabled: boolean; url: string; main: Storage; old: Storage | null; configured: Storage; files: number; bytes: number; freeBytes: number | null; defaultPath: string;
+  move: { running: boolean; done: number; total: number; bytes: number; failed: number; error: string | null };
+}
+export interface ServerView {
+  values: Record<string, any>; metricsTokenSet: boolean;
+  /** keys set in the panel, such as "publicUrl" or "blossom.enabled"; the others come from the configuration */
+  changed: string[];
+  geoip: { enabled: boolean; uploaded: boolean; built: number | null; type: string | null };
+  fixed: { host: string; port: number; dataDir: string; workers: number; queryThreads: number; dbMaxGib: number; shutdownTimeoutMs: number; owners: string[] };
+}
+export interface LogLine { at: number; level: "debug" | "info" | "warn" | "error"; text: string }

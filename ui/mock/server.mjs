@@ -77,6 +77,17 @@ const blobs = Array.from({ length: 70 }, (_, i) => {
   const sha256 = hex(`blob${i}`);
   return { sha256, size: 40_000 + int(type.startsWith("video") ? 60e6 : 4e6), type, owners: [pick(people).pubkey], createdAt: START - i * 7000 - int(5000), status: i % 11 === 2 ? "pending" : i % 16 === 5 ? "blocked" : "approved", moderatedBy: null, hasThumbnail: type.startsWith("image") || type.startsWith("video"), url: `${ORIGIN}/${sha256}` };
 });
+const store = { main: { kind: "s3", endpoint: "https://3f1c9e.r2.cloudflarestorage.com", region: "auto", bucket: "relay-media", accessKeyId: "a81be0c94f", secretSet: true, publicUrl: "https://media.example.com" }, old: { kind: "disk", path: "/var/lib/beamhop/blobs" }, move: { running: true, done: 21, total: 70, bytes: 48e6, failed: 0, error: null } };
+function storageView() {
+  if (store.move.running && ++store.move.done >= store.move.total) { store.move.running = false; store.old = null; }
+  return { enabled: true, url: "https://relay.example.com", ...store, configured: { kind: "disk", path: "/var/lib/beamhop/blobs" }, files: blobs.length, bytes: blobs.reduce((n, b) => n + b.size, 0), freeBytes: store.main.kind === "disk" ? 61e9 : null, defaultPath: "/var/lib/beamhop/blobs" };
+}
+const server = {
+  values: { publicUrl: "https://relay.example.com", trustProxy: true, proxyIpHeader: "x-forwarded-for", trustedProxies: ["10.0.0.0/8"], prometheus: true, metricsRetentionDays: 90, pushSubject: "", logLevel: "info", logFormat: "text",
+    blossom: { enabled: true, uploadsPerMinutePerIp: 60, uploadsPerMinutePerPubkey: 30, maxConcurrentUploads: 64, maxConcurrentUploadsPerIp: 8 } },
+  metricsTokenSet: true, changed: ["publicUrl", "trustProxy"], geoip: { enabled: true, uploaded: false, built: START - 86400 * 20, type: "GeoLite2-City" },
+  fixed: { host: "0.0.0.0", port: 8000, dataDir: "/var/lib/beamhop", workers: 0, queryThreads: 0, dbMaxGib: 1024, shutdownTimeoutMs: 10000, owners: [ME] },
+};
 let blocklist = [{ sha256: hex("bad1"), reason: "Reported as malware", createdAt: START - 90000, blockedBy: ME }, { sha256: hex("bad2"), reason: "", createdAt: START - 400000, blockedBy: null }];
 const TYPES = ["spam", "spam", "nudity", "impersonation", "illegal", "profanity", "other"];
 const reports = Array.from({ length: 34 }, (_, i) => {
@@ -271,6 +282,7 @@ const routes = [
   ["GET", "/events/export", ({ q }) => ({ ndjson: events.filter((e) => JSON.parse(q.get("filters")).some((f) => matches(f, e))).map((e) => JSON.stringify(e)).join("\n") }), "content.export"],
   ["POST", "/events/import", ({ raw }) => { const n = raw.split("\n").filter(Boolean).length; return { imported: Math.max(0, n - 2), duplicates: Math.min(1, n), rejected: n > 1 ? 1 : 0, errors: n > 1 ? ["line 2: invalid signature"] : [] }; }, "content.import"],
   ["GET", "/events/bans", () => ({ items: bans }), "content.view"],
+  ["POST", "/events/bans", ({ body }) => { bans.unshift({ id: body.id, reason: body.reason ?? "", by: ME, at: now(), byRole: ROLE }); return { ok: true }; }, "content.delete"],
   ["DELETE", "/events/bans/:id", ({ p }) => { bans = bans.filter((b) => b.id !== p.id); return { ok: true }; }, "content.delete"],
   ["GET", "/events/:id", ({ p }) => eventView(find(events, (e) => e.id === p.id)), "content.view"],
   ["DELETE", "/events/:id", ({ p }) => { bans.unshift({ id: p.id, reason: "", by: ME, at: now(), byRole: ROLE }); return { deleted: remove((e) => e.id === p.id) }; }, "content.delete"],
@@ -283,6 +295,7 @@ const routes = [
   ["GET", "/media", ({ q }) => { const t = q.get("type"); return page(blobs.filter((b) => (!q.get("status") || b.status === q.get("status")) && (!q.get("pubkey") || b.owners.includes(q.get("pubkey"))) && (!t || (t.endsWith("/*") ? b.type.startsWith(t.slice(0, -1)) : b.type === t))), q); }, "media.view"],
   ["GET", "/media/stats", () => { const m = {}; for (const b of blobs) { m[b.type] ??= { type: b.type, count: 0, bytes: 0 }; m[b.type].count++; m[b.type].bytes += b.size; } return { count: blobs.length, bytes: blobs.reduce((n, b) => n + b.size, 0), byType: Object.values(m), pending: blobs.filter((b) => b.status === "pending").length }; }, "media.view"],
   ["GET", "/media/blocklist", () => ({ items: blocklist }), "media.view"],
+  ["POST", "/media/blocklist", ({ body }) => { blocklist.unshift({ sha256: body.sha256, reason: "", createdAt: now(), blockedBy: ME }); return { ok: true }; }, "media.moderate"],
   ["DELETE", "/media/blocklist/:sha", ({ p }) => { blocklist = blocklist.filter((b) => b.sha256 !== p.sha); return { ok: true }; }, "media.moderate"],
   ["POST", "/media/bulk", ({ body }) => { for (const s of body.sha256s) { const b = blobs.find((x) => x.sha256 === s); if (body.action === "delete") blobs.splice(blobs.indexOf(b), 1); else b.status = body.action === "approve" ? "approved" : "blocked"; } return { ok: body.sha256s.length, failed: [] }; }, "media.moderate"],
   ["GET", "/media/:sha/raw", ({ p }) => { const b = find(blobs, (x) => x.sha256 === p.sha); const h = parseInt(p.sha.slice(0, 4), 16) % 360; return b.type.startsWith("image") || b.type.startsWith("video") ? { svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300"><rect width="400" height="300" fill="hsl(${h} 35% 72%)"/><path d="M0 ${150 + (h % 60)}q100-70 200 0t200 0v200H0z" fill="hsl(${h} 38% 45%)"/><circle cx="${60 + h}" cy="70" r="26" fill="hsl(${h} 60% 88%)"/></svg>` } : { svg: "<svg xmlns='http://www.w3.org/2000/svg'/>" }; }, "media.view"],
@@ -291,6 +304,10 @@ const routes = [
 
   ["GET", "/groups", () => ({ items: groups.map(({ memberList, ...g }) => g) }), "groups.view"],
   ["GET", "/groups/:id", ({ p }) => find(groups, (g) => g.id === p.id), "groups.view"],
+  ["POST", "/groups", ({ body }) => { const g = { about: "", picture: "", ...body, id: body.id || randomBytes(8).toString("hex"), members: 1, admins: [body.admin], createdAt: now(), memberList: [{ pubkey: body.admin, roles: ["admin"] }] }; groups.push(g); return g; }, "groups.manage"],
+  ["PATCH", "/groups/:id", ({ p, body }) => Object.assign(find(groups, (g) => g.id === p.id), body), "groups.manage"],
+  ["PUT", "/groups/:id/members/:pk", ({ p, body }) => { const g = find(groups, (x) => x.id === p.id); g.memberList = [...(g.memberList ?? []).filter((m) => m.pubkey !== p.pk), { pubkey: p.pk, roles: body.roles }]; g.members = g.memberList.length; return g; }, "groups.manage"],
+  ["DELETE", "/groups/:id/members/:pk", ({ p }) => { const g = find(groups, (x) => x.id === p.id); g.memberList = (g.memberList ?? []).filter((m) => m.pubkey !== p.pk); g.members = g.memberList.length; return g; }, "groups.manage"],
   ["DELETE", "/groups/:id", ({ p }) => { groups = groups.filter((g) => g.id !== p.id); return { ok: true }; }, "groups.manage"],
   ["GET", "/invites", () => ({ items: invites }), "invites.manage"],
   ["POST", "/invites", ({ body }) => { const items = Array.from({ length: body.count ?? 1 }, () => invite({ maxUses: body.maxUses ?? 1, expiresAt: body.expiresAt ?? null, note: body.note ?? "" })); invites.unshift(...items); return { items }; }, "invites.manage"],
@@ -301,6 +318,21 @@ const routes = [
 
   ["GET", "/settings", () => ({ settings }), "settings.view"],
   ["PATCH", "/settings", ({ body }) => { for (const [k, v] of Object.entries(body)) { if (!settings[k]) throw new Fail(400, `unknown field \`${k}\``, "validation"); Object.assign(settings[k], v); } log("settings.update", null, body); return { settings }; }, "settings.edit"],
+  ["GET", "/storage", () => storageView(), "admins.manage"],
+  ["POST", "/storage/test", () => ({ ok: true, ms: 48 }), "admins.manage"],
+  ["PUT", "/storage", ({ body }) => { const { secretAccessKey, ...main } = body.storage; store.old = store.main; store.main = { ...main, ...(main.kind === "s3" && { secretSet: true }) }; store.move = { running: body.move, done: 0, total: blobs.length, bytes: 0, failed: 0, error: null }; return storageView(); }, "admins.manage"],
+  ["POST", "/storage/move", () => { store.move = { running: true, done: 0, total: blobs.length, bytes: 0, failed: 0, error: null }; return storageView(); }, "admins.manage"],
+  ["POST", "/storage/stop", () => { store.move.running = false; return storageView(); }, "admins.manage"],
+  ["GET", "/server", () => server, "admins.manage"],
+  ["PATCH", "/server", ({ body }) => { const { blossom, metricsToken, ...v } = body.values; for (const [k, x] of Object.entries({ ...v, ...Object.fromEntries(Object.entries(blossom ?? {}).map(([k, x]) => [`blossom.${k}`, x])) })) { server.changed = server.changed.filter((c) => c !== k); if (x === null) continue; server.changed.push(k); const [a, b] = k.split("."); if (b) server.values[a][b] = x; else server.values[a] = x; } if (metricsToken !== undefined) server.metricsTokenSet = metricsToken !== null; return server; }, "admins.manage"],
+  ["PUT", "/server/geoip", () => { server.geoip = { enabled: true, uploaded: true, built: START, type: "DBIP-City-Lite" }; return server; }, "admins.manage"],
+  ["DELETE", "/server/geoip", () => { server.geoip = { enabled: false, uploaded: false, built: null, type: null }; return server; }, "admins.manage"],
+  ["GET", "/server/log", () => ({ items: [["warn", "[blossom] deleting 0f3a… failed, will retry: S3 503"], ["info", "[retention] deleted 1204 events"], ["info", "[server] listening on 0.0.0.0:8000"]].map(([level, text], i) => ({ at: (START - i * 500) * 1000, level, text })) }), "admins.manage"],
+  ["POST", "/server/run", ({ body }) => (body.task === "retention" ? { deleted: 12 } : { ok: true }), "admins.manage"],
+  ["POST", "/server/backup", () => ({ id: "00", size: 52_000_000 }), "admins.manage"],
+  ["GET", "/server/backup/:id", () => ({ ndjson: "" }), "admins.manage"],
+  ["PUT", "/plugins/:name", ({ p }) => { const x = plugins.find((y) => y.name === p.name); if (!x) plugins.push({ name: p.name, version: "1.0.0", description: "Just installed", enabled: false, status: "disabled", uploaded: true }); return { items: plugins }; }, "plugins.manage"],
+  ["DELETE", "/plugins/:name", ({ p }) => { plugins.splice(plugins.findIndex((x) => x.name === p.name), 1); return { items: plugins }; }, "plugins.manage"],
   ["GET", "/plugins", () => ({ items: plugins }), "plugins.view"],
   ["POST", "/plugins/:name/:what", ({ p }) => { const x = find(plugins, (y) => y.name === p.name); x.enabled = p.what === "enable"; x.status = x.enabled ? "running" : "disabled"; delete x.error; return x; }, "plugins.manage"],
   ["GET", "/plugins/:name/settings", ({ p }) => ({ values: pluginValues[p.name] ?? {}, schema: find(plugins, (y) => y.name === p.name).settingsSchema ?? {} }), "plugins.view"],
@@ -308,6 +340,7 @@ const routes = [
   ["GET", "/audit", ({ q }) => ({ items: audit.filter((e) => (!q.get("before") || e.id < Number(q.get("before"))) && ["actor", "action", "target"].every((k) => !q.get(k) || e[k] === q.get(k))).slice(0, Number(q.get("limit") ?? 50)) }), "audit.view"],
   ["GET", "/push/vapid", () => ({ publicKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U" })],
   ["POST", "/push/subscribe", ({ body }) => ({ ok: true, topics: body.topics })],
+  ["POST", "/push/test", () => ({ sent: 1, devices: 1, error: null })],
   ["POST", "/push/unsubscribe", () => ({ ok: true, removed: true })],
 ];
 function route(method, path) {

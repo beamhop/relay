@@ -69,3 +69,10 @@ and `/metrics` show both numbers.
 
 Opening LMDB, `getrusage`, `setrlimit`, `prctl`, and a zeroed struct for each of the libc calls. Signature checks and LMDB are C
 libraries (libsecp256k1, LMDB). Everything else is safe Rust.
+
+## Changing storage
+
+Uploads can move to another folder or bucket while the relay runs. New files go to the new place at once; the old one
+stays as a fallback for reads. A background task then takes each file under its lock, copies it, checks the copy's hash
+and only then deletes the original, so stopping at any point loses nothing and the move continues after a restart. A
+switch waits for uploads that are just being stored, so no file ends up recorded but in neither place.

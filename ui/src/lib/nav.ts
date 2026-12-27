@@ -21,9 +21,11 @@ export const NAV: NavItem[][] = [
   ],
   [
     { to: "/settings", label: "Settings", icon: "settings", perm: "settings.view", words: "access limits moderation retention word filters" },
+    { to: "/storage", label: "Storage", icon: "storage", perm: "admins.manage", words: "blossom files s3 bucket r2 minio folder disk move" },
+    { to: "/server", label: "Server", icon: "system", perm: "admins.manage", words: "address url proxy metrics token log backup maintenance geoip location database" },
     { to: "/plugins", label: "Plugins", icon: "plugins", perm: "plugins.view", words: "extensions wasm" },
     { to: "/audit", label: "Audit log", icon: "audit", perm: "audit.view", words: "history changes who" },
-    { to: "/system", label: "System", icon: "system", perm: "dashboard.view", words: "version database memory nips" },
+    { to: "/system", label: "System", icon: "info", perm: "dashboard.view", words: "version database memory nips" },
   ],
 ];
 export const ACCOUNT: NavItem = { to: "/account", label: "Account", icon: "account", words: "password passkey two-factor sessions notifications theme privacy" };
@@ -46,6 +48,8 @@ export const ROUTES: Route[] = [
   { path: "/plugins/:name", title: "Plugin", perm: "plugins.view", load: () => import("../pages/Plugin.svelte") },
   { path: "/settings", title: "Settings", perm: "settings.view", load: () => import("../pages/Settings.svelte") },
   { path: "/settings/:section", title: "Settings", perm: "settings.view", load: () => import("../pages/Settings.svelte") },
+  { path: "/storage", title: "Storage", perm: "admins.manage", load: () => import("../pages/Storage.svelte") },
+  { path: "/server", title: "Server", perm: "admins.manage", load: () => import("../pages/Server.svelte") },
   { path: "/audit", title: "Audit log", perm: "audit.view", load: () => import("../pages/Audit.svelte") },
   { path: "/account", title: "Account", load: () => import("../pages/Account.svelte") },
   { path: "/system", title: "System", perm: "dashboard.view", load: () => import("../pages/System.svelte") },

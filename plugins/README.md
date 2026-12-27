@@ -1,7 +1,8 @@
 # Plugins
 
-A plugin is one WebAssembly file in the plugins folder (`<data dir>/plugins` unless `pluginsDir` says otherwise). Its
-file name is its name. Restart the relay to pick up new files; enable, disable and configure them in the admin panel.
+A plugin is one WebAssembly file, and its file name is its name. Install, enable, configure and remove plugins on the
+Plugins page of the admin panel, which keeps them in `<data dir>/plugins`. Files put there or in `pluginsDir` by hand show
+up on that page too, without a restart.
 
 Plugins run in a sandbox: no files, no network, 64 MB of memory, 200 ms per call. One that crashes or takes too long is
 restarted, and the event it was looking at is refused.

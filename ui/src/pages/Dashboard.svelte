@@ -132,7 +132,7 @@
       {/if}
     </div>
     {#if session.system && !session.system.geoipEnabled}
-      <p class="dim measure">The relay has no location database. Point <code>geoip</code> in its configuration to a GeoLite2 or DB-IP city file to see countries here.</p>
+      <p class="dim measure">The relay has no location database. Upload a GeoLite2 or DB-IP city file on the <a href={href("/server")}>Server</a> page to see countries here.</p>
     {:else if geo.error}
       <Failed error={geo.error} retry={geo.reload} />
     {:else}
