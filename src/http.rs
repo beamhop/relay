@@ -492,10 +492,9 @@ fn landing(app: &App) -> Resp {
     if !i.terms_of_service.is_empty() {
         links.push(format!("<a href=\"{}\">Terms of service</a>", escape(&i.terms_of_service)));
     }
-    if app.cfg().admin {
-        links.push("<a href=\"/admin/\">Admin panel</a>".into());
+    if !links.is_empty() {
+        b += &format!("<p>{}</p>", links.join(" · "));
     }
-    b += &format!("<p>{}</p>", links.join(" · "));
     page(&escape(&i.name), &b, "")
 }
 
