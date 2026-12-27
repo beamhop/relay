@@ -38,8 +38,8 @@ use tokio::sync::Semaphore;
 
 /// A refusal: status and reason. Anything unexpected is a 500 whose cause only goes to the log.
 pub struct E {
-    status: u16,
-    why: String,
+    pub status: u16,
+    pub why: String,
 }
 impl E {
     fn new(status: u16, why: impl Into<String>) -> E {
@@ -871,7 +871,7 @@ async fn mirror(app: &Arc<App>, r: &mut Req) -> R<Resp> {
 }
 
 /// Follows redirects itself, so every address on the way is checked.
-async fn fetch_remote(app: &App, url: &str) -> R<hyper::Response<Incoming>> {
+pub async fn fetch_remote(app: &App, url: &str) -> R<hyper::Response<Incoming>> {
     let cfg = app.cfg();
     let c = &cfg.blossom;
     let mut url = parse_url(url).ok_or(E::new(400, "invalid mirror url"))?;
@@ -903,7 +903,7 @@ async fn fetch_remote(app: &App, url: &str) -> R<hyper::Response<Incoming>> {
     Err(E::new(502, "too many redirects"))
 }
 /// An absolute address, with characters that should have been escaped but weren't.
-fn parse_url(s: &str) -> Option<Uri> {
+pub fn parse_url(s: &str) -> Option<Uri> {
     let s: String = s.trim().bytes().map(|b| if b.is_ascii_graphic() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     s.parse::<Uri>().ok().filter(|u| u.scheme().is_some() && u.host().is_some_and(|h| !h.is_empty()))
 }

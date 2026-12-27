@@ -41,6 +41,22 @@ async fn receive(app: &App, body: Option<Incoming>, max: u64) -> R<PathBuf> {
     }
 }
 
+/// Downloads a file someone named by its address.
+pub async fn fetch(app: &App, url: &str, max: u64) -> R<PathBuf> {
+    let r = crate::blossom::fetch_remote(app, url).await.map_err(|e| bad(format!("the file could not be fetched: {}", e.why)))?;
+    receive(app, Some(r.into_body()), max).await
+}
+fn use_geoip(app: &App, me: &Me, f: PathBuf) -> R<()> {
+    if let Err(e) = crate::geo::read(&f) {
+        let _ = std::fs::remove_file(&f);
+        return Err(bad(format!("this isn't a usable location database: {e}")));
+    }
+    std::fs::rename(&f, server::geoip_path(&app.base)).map_err(|e| E(500, e.to_string(), None))?;
+    app.geo.reload(&app.base);
+    log(app, me, "server.geoip", None, json!({ "type": app.geo.kind() }));
+    Ok(())
+}
+
 /// Requests whose body or answer is a file; None for any other.
 pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
     let p: Vec<String> = path.split('/').map(crate::http::unescape).collect();
@@ -58,13 +74,7 @@ pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
             "geoip" => {
                 owner(&me)?;
                 let f = receive(app, body, 512 << 20).await?;
-                if let Err(e) = crate::geo::read(&f) {
-                    let _ = std::fs::remove_file(&f);
-                    return Err(bad(format!("this isn't a usable location database: {e}")));
-                }
-                std::fs::rename(&f, server::geoip_path(&app.base)).map_err(|e| E(500, e.to_string(), None))?;
-                app.geo.reload(&app.base);
-                log(app, &me, "server.geoip", None, json!({ "type": app.geo.kind() }));
+                use_geoip(app, &me, f)?;
                 Ok(json_reply(200, &server::view(app)))
             }
             "plugin" => {
@@ -150,6 +160,11 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
             log(app, me, "server.update", None, json!({ "values": o }));
             Ok(server::view(app))
         }
+        ("POST", ["server", "geoip"]) => {
+            let f = fetch(app, v["url"].as_str().unwrap_or(""), 512 << 20).await?;
+            use_geoip(app, me, f)?;
+            Ok(server::view(app))
+        }
         ("DELETE", ["server", "geoip"]) => {
             let _ = std::fs::remove_file(server::geoip_path(&app.base));
             app.geo.reload(&app.base);
@@ -185,7 +200,7 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
             });
             let size = made.await.map_err(|e| E(500, e.to_string(), None))??;
             log(app, me, "server.backup", None, json!({ "bytes": size }));
-            Ok(json!({ "id": id, "size": size }))
+            Ok(json!({ "id": id, "size": size, "url": format!("{}/admin/api/server/backup/{id}", app.cfg().url()) }))
         }
         _ => Err(api::no_route()),
     }

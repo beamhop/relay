@@ -30,6 +30,8 @@ pub struct User {
     pub allowed: bool,
     pub denied: bool,
     pub role: Option<Role>,
+    /// may use the relay through agents
+    pub mcp: bool,
     pub notes: String,
     pub tags: Vec<String>,
     pub rate_limit: Option<RateOverride>,

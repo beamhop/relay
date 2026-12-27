@@ -1,6 +1,8 @@
 //! Admin panel: static files, REST API under /admin/api, live stream, NIP-86.
+mod agents;
 mod api;
 mod auth;
+mod mcp;
 mod nip86;
 mod push;
 mod reports;
@@ -25,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub use auth::{forget_logins, set_password};
 pub use nip86::nip86;
+pub use {agents::route as oauth, mcp::route as mcp};
 
 /// An API refusal: status, message, machine-readable code.
 pub struct E(pub u16, pub String, pub Option<&'static str>);
@@ -89,6 +92,9 @@ pub struct Admin {
     hashing: tokio::sync::Semaphore,
     streams: Mutex<HashMap<Key32, u32>>,
     push: push::Push,
+    /// connected agents by id, and approvals whose tokens weren't fetched yet by the code's hash
+    agents: RwLock<HashMap<String, agents::Agent>>,
+    codes: Mutex<HashMap<String, agents::Code>>,
     seq: AtomicU64,
 }
 
@@ -110,7 +116,7 @@ impl Admin {
             secret: secret.try_into().map_err(|_| "bad admin key in the database")?,
             sessions: RwLock::new(store.kv_list::<Session>("session").into_iter().filter(|s| s.1.expires_at > t).collect()),
             used: Default::default(), pending: Default::default(), hashing: tokio::sync::Semaphore::new(1), streams: Default::default(),
-            push: push::Push::new(&vapid)?, seq: 0.into(),
+            push: push::Push::new(&vapid)?, agents: RwLock::new(store.kv_list("agent").into_iter().collect()), codes: Default::default(), seq: 0.into(),
         })
     }
 }
@@ -122,6 +128,14 @@ pub struct Me {
     /// id and data of the panel session; None for NIP-98 requests
     pub session: Option<(String, Session)>,
     pub ip: IpAddr,
+    pub agent: Option<Via>,
+}
+/// The agent an admin acts through.
+pub struct Via {
+    pub id: String,
+    pub name: String,
+    pub write: bool,
+    pub sensitive: bool,
 }
 impl Me {
     pub fn can(&self, p: &str) -> bool {
@@ -160,7 +174,10 @@ pub fn audit(app: &App, actor: &str, action: &str, target: Option<&str>, details
     let e = json!({ "id": id, "at": now_ms() / 1000, "actor": actor, "action": action, "target": target, "details": details, "ip": ip.map(|i| i.to_string()) });
     app.writer.submit(move |w| w.kv_put("audit", &format!("{id:016}"), &e), |_| {});
 }
-fn log(app: &App, me: &Me, action: &str, target: Option<&str>, details: Value) {
+fn log(app: &App, me: &Me, action: &str, target: Option<&str>, mut details: Value) {
+    if let (Some(a), Some(d)) = (&me.agent, details.as_object_mut()) {
+        d.insert("agent".into(), format!("{} ({})", a.name, a.id).into());
+    }
     audit(app, &me.hex(), action, target, details, Some(me.ip));
 }
 
@@ -244,6 +261,7 @@ pub fn start(app: &Arc<App>) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             auth::sweep(&a);
+            agents::sweep(&a);
             server::sweep(&a, std::time::Duration::from_secs(3600));
         }
     });

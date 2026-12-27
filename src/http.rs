@@ -248,7 +248,7 @@ async fn handle(app: Arc<App>, mut r: Request<Incoming>, peer: IpAddr) -> Resp {
     let (ip, local) = client_ip(&app, r.headers(), peer);
     let path = r.uri().path().to_string();
     let probe = path.starts_with("/health") || path == "/metrics";
-    let admin = path == "/admin" || path.starts_with("/admin/") || r.headers().get("content-type").is_some_and(|c| c.as_bytes().starts_with(b"application/nostr+json+rpc"));
+    let admin = path == "/admin" || path.starts_with("/admin/") || path == "/mcp" || path.starts_with("/oauth/") || r.headers().get("content-type").is_some_and(|c| c.as_bytes().starts_with(b"application/nostr+json+rpc"));
     if app.stopping.load(Relaxed) && !probe {
         return with(reply(503, "text/plain", "shutting down"), &[("retry-after", "5")]);
     }
@@ -351,6 +351,8 @@ async fn route(app: Arc<App>, r: Req) -> Resp {
         },
         p if p.starts_with("/invite/") && get => invite_page(&app, &unescape(&p[8..])),
         p if (p == "/admin" || p.starts_with("/admin/")) && app.cfg().admin => crate::admin::route(app, r).await,
+        "/mcp" | "/mcp/" if app.cfg().admin => crate::admin::mcp(app, r).await,
+        p if app.cfg().admin && (p.starts_with("/oauth/") || p.starts_with("/.well-known/oauth-")) => crate::admin::oauth(app, r).await,
         p if p.starts_with("/plugins/") => crate::plugins::route(app, r).await,
         _ if app.cfg().blossom.enabled => crate::blossom::route(app, r).await,
         _ => reply(404, "text/plain", "not found"),

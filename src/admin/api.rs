@@ -49,20 +49,27 @@ pub async fn handle(app: &Arc<App>, r: &mut Req, path: &str) -> R<Resp> {
         }
         _ => {}
     }
-    let out = match p[0] {
-        "users" | "admins" => users(app, &me, r, m, &p, &v).await?,
-        "events" => events(app, &me, r, m, &p, &v).await?,
-        "reports" => reports::handle(app, &me, r, m, &p, &v).await?,
-        "media" => media(app, &me, r, m, &p, &v).await?,
-        "push" => push::handle(app, &me, m, &p, &v).await?,
-        "plugins" => plugins(app, &me, m, &p, &v).await?,
-        "storage" => server::storage(app, &me, m, &p, &v).await?,
-        "server" => server::handle(app, &me, m, &p, &v).await?,
-        "metrics" => metrics(app, &me, r, m, &p).await?,
-        _ => misc(app, &me, r, m, &p, &v).await?,
-    };
+    let out = dispatch(app, &me, r, &p, &v).await?;
     let created = m == "POST" && matches!(p[..], ["users"] | ["invites"] | ["ip-rules"]);
     Ok(json_reply(if created { 201 } else { 200 }, &out))
+}
+
+/// Everything that takes and returns JSON; also what agents use.
+pub async fn dispatch(app: &Arc<App>, me: &Me, r: &Req, p: &[&str], v: &Value) -> R {
+    let m = r.method.as_str();
+    match p[0] {
+        "users" | "admins" => users(app, me, r, m, p, v).await,
+        "events" => events(app, me, r, m, p, v).await,
+        "reports" => reports::handle(app, me, r, m, p, v).await,
+        "media" => media(app, me, r, m, p, v).await,
+        "push" => push::handle(app, me, m, p, v).await,
+        "plugins" => plugins(app, me, m, p, v).await,
+        "storage" => server::storage(app, me, m, p, v).await,
+        "server" => server::handle(app, me, m, p, v).await,
+        "metrics" => metrics(app, me, r, m, p).await,
+        "agents" => agents::handle(app, me, r, m, p, v).await,
+        _ => misc(app, me, r, m, p, v).await,
+    }
 }
 
 pub fn no_route() -> E {
@@ -331,11 +338,19 @@ async fn users(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value)
                     if was == Some(Role::Owner) && role != Some(Role::Owner) && owners == 0 {
                         return Err(E(409, "a relay needs at least one owner".into(), Some("last_owner")));
                     }
-                    change(app, &pk, |u| u.role = role).await?;
+                    change(app, &pk, |u| {
+                        u.role = role;
+                        u.mcp &= role.is_some();
+                    }).await?;
                     if role.is_none() {
                         auth::forget_logins(app, pk).await?;
                     }
                     log(app, me, "user.role", Some(&id), json!({ "from": was.map(role_name), "to": role.map(role_name) }));
+                    Ok(one_user(app, &pk))
+                }
+                ("PUT", ["mcp"]) => {
+                    let on = v["enabled"].as_bool().ok_or_else(|| bad("enabled must be true or false"))?;
+                    agents::allow(app, me, &pk, on).await?;
                     Ok(one_user(app, &pk))
                 }
                 ("GET", ["events"]) => {
@@ -512,6 +527,33 @@ async fn events(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value
             }
             log(app, me, "event.delete", None, json!({ "ids": v["ids"], "filters": v["filters"], "reason": v["reason"], "deleted": n }));
             Ok(json!({ "deleted": n }))
+        }
+        ("POST", ["events", "add"]) => {
+            me.need("content.import")?;
+            let l = v["events"].as_array().filter(|l| !l.is_empty() && l.len() <= 500).ok_or_else(|| bad("events must list 1 to 500 events"))?;
+            let bypass = v["bypassPolicies"] == true;
+            let (mut new, mut dup, mut errors, mut wait) = (0, 0, vec![], vec![]);
+            for e in l {
+                let s = e.to_string();
+                match Ev::parse(&s) {
+                    Ok(ev) => {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        wait.push((hex(&ev.id), rx));
+                        app.publish(ev, s.len(), Src::Import { bypass }, Box::new(move |ok, m| drop(tx.send((ok, m.to_string())))));
+                    }
+                    Err(x) => errors.push(json!({ "id": e["id"], "error": x.reason })),
+                }
+            }
+            for (id, rx) in wait {
+                match rx.await {
+                    Ok((true, m)) if m.starts_with("duplicate") => dup += 1,
+                    Ok((true, _)) => new += 1,
+                    Ok((false, m)) => errors.push(json!({ "id": id, "error": m })),
+                    Err(_) => errors.push(json!({ "id": id, "error": "lost" })),
+                }
+            }
+            log(app, me, "event.import", None, json!({ "imported": new, "duplicates": dup, "rejected": errors.len(), "bypassPolicies": bypass }));
+            Ok(json!({ "imported": new, "duplicates": dup, "rejected": errors.len(), "errors": errors }))
         }
         ("GET", ["events", "bans"]) => {
             me.need("content.view")?;
@@ -802,6 +844,15 @@ async fn plugins(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> R {
         ("POST", ["plugins", name, what @ ("enable" | "disable")]) => {
             app.plugins.set_enabled(app, name, *what == "enable").await.map_err(|e| E(400, e, Some("plugin_error")))?;
             log(app, me, &format!("plugin.{what}"), Some(name), json!({}));
+            Ok(json!({ "items": app.plugins.list() }))
+        }
+        ("POST", ["plugins"]) => {
+            let (name, url) = (v["name"].as_str().unwrap_or(""), v["url"].as_str().unwrap_or(""));
+            let f = server::fetch(app, url, 32 << 20).await?;
+            let b = std::fs::read(&f);
+            let _ = std::fs::remove_file(&f);
+            app.plugins.install(app, name, b.map_err(|e| E(500, e.to_string(), None))?).await.map_err(|e| E(400, e, Some("plugin_error")))?;
+            log(app, me, "plugin.install", Some(name), json!({ "url": url }));
             Ok(json!({ "items": app.plugins.list() }))
         }
         ("DELETE", ["plugins", name]) => {

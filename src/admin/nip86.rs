@@ -20,7 +20,7 @@ pub async fn nip86(app: Arc<App>, mut r: Req) -> Resp {
         None => return out(401, json!({ "result": null, "error": "unauthorized: missing NIP-98 authorization" })),
         Some(Err(e)) => return out(401, json!({ "result": null, "error": format!("unauthorized: {e}") })),
         Some(Ok(pk)) => match app.users.role(&pk) {
-            Some(role) => Me { pk, role, session: None, ip: r.ip },
+            Some(role) => Me { pk, role, session: None, ip: r.ip, agent: None },
             None => return out(403, json!({ "result": null, "error": "forbidden: not an admin" })),
         },
     };

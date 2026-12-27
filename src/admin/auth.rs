@@ -47,6 +47,7 @@ async fn edit<T: Send + 'static>(app: &App, pk: &Key32, f: impl FnOnce(&mut Logi
 
 pub async fn forget_logins(app: &App, pk: Key32) -> Result<(), String> {
     end_sessions(app, |_, s| s.pubkey == hex(&pk)).await?;
+    agents::end(app, |a| a.pubkey == hex(&pk)).await?;
     app.writer.run(move |w| {
         let l: Logins = w.kv_get("login", &hex(&pk))?.unwrap_or_default();
         for k in &l.passkeys {
@@ -94,7 +95,7 @@ pub fn identify(app: &App, r: &Req, body: &[u8]) -> R<Option<Me>> {
     let mutating = !matches!(r.method, Method::GET | Method::HEAD);
     if let Some(n) = crate::http::nip98(app, r, body) {
         let pk = n.map_err(|m| E(401, m, Some("unauthorized")))?;
-        return Ok(app.users.role(&pk).filter(|_| !banned(app, &pk)).map(|role| Me { pk, role, session: None, ip: r.ip }));
+        return Ok(app.users.role(&pk).filter(|_| !banned(app, &pk)).map(|role| Me { pk, role, session: None, ip: r.ip, agent: None }));
     }
     if mutating {
         if !same_origin(app, r) {
@@ -117,9 +118,9 @@ pub fn identify(app: &App, r: &Req, body: &[u8]) -> R<Option<Me>> {
             app.writer.submit(move |w| w.kv_put("session", &id, &x), |_| {});
         }
     }
-    Ok(app.users.role(&pk).filter(|_| !banned(app, &pk)).map(|role| Me { pk, role, session: Some((id, s)), ip: r.ip }))
+    Ok(app.users.role(&pk).filter(|_| !banned(app, &pk)).map(|role| Me { pk, role, session: Some((id, s)), ip: r.ip, agent: None }))
 }
-fn banned(app: &App, pk: &Key32) -> bool {
+pub fn banned(app: &App, pk: &Key32) -> bool {
     !app.users.owners().contains(pk) && app.users.get(pk).is_some_and(|u| u.denied || u.status == crate::users::Status::Banned)
 }
 /// Whether a stream opened with this session may stay open.
@@ -150,7 +151,7 @@ async fn sign_in(app: &App, r: &Req, pk: Key32, method: &str) -> R<Resp> {
     let (k, v) = (id.clone(), s.clone());
     app.writer.run(move |w| w.kv_put("session", &k, &v)).await?;
     app.admin.sessions.write().insert(id.clone(), s.clone());
-    let me = Me { pk, role, session: Some((id, s)), ip: r.ip };
+    let me = Me { pk, role, session: Some((id, s)), ip: r.ip, agent: None };
     log(app, &me, "auth.login", None, json!({ "method": method }));
     Ok(set_cookie(app, json_reply(200, &json!({ "me": view(app, &me) })), "bh_session", &token, SESSION_SEC))
 }
@@ -165,7 +166,7 @@ pub fn view(app: &App, me: &Me) -> Value {
 
 // ------------------------------------------------------------------ challenges and limits
 
-fn mac(app: &App, m: &str) -> String {
+pub fn mac(app: &App, m: &str) -> String {
     hex(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &app.admin.secret), m.as_bytes()).as_ref())
 }
 /// Self-contained, so pending logins take no memory.
@@ -186,7 +187,7 @@ fn open_challenge(app: &App, purpose: &str, c: &str) -> R<()> {
     }
     Ok(())
 }
-fn limit(app: &App, what: &str, key: &[u8], per_min: f32) -> R<()> {
+pub fn limit(app: &App, what: &str, key: &[u8], per_min: f32) -> R<()> {
     if app.rate.take(app.rate.key(what, &[key]), per_min, per_min, 1.0) {
         return Ok(());
     }
@@ -282,6 +283,9 @@ fn check_totp(app: &App, pk: &Key32, secret: &str, code: &str) -> R<()> {
 
 /// Changing how one signs in needs more than a session cookie, which could be stolen.
 pub async fn fresh(app: &App, me: &Me, body: &Value) -> R<()> {
+    if let Some(a) = &me.agent {
+        return if a.sensitive { Ok(()) } else { Err(forbidden("this connection may not use sensitive tools; the admin can connect again and allow it", "forbidden")) };
+    }
     let Some((_, s)) = &me.session else { return Ok(()) };
     if now() - s.created_at <= FRESH_SEC {
         return Ok(());
