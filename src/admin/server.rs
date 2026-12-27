@@ -65,6 +65,7 @@ pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
         ("PUT", ["server", "geoip"]) => ("geoip", ""),
         ("PUT", ["plugins", n]) => ("plugin", *n),
         ("GET", ["server", "backup", n]) => ("backup", *n),
+        ("GET", ["server", "backups", n]) => ("stored", *n),
         ("PUT", ["server", "restore", n]) => ("restore", *n),
         _ => return None,
     };
@@ -87,6 +88,15 @@ pub async fn files(app: &Arc<App>, r: &mut Req, path: &str) -> Option<R<Resp>> {
                 app.plugins.install(app, name, b).await.map_err(|e| E(400, e, Some("plugin_error")))?;
                 log(app, &me, "plugin.install", Some(name), json!({}));
                 Ok(json_reply(200, &json!({ "items": app.plugins.list() })))
+            }
+            "stored" => {
+                owner(&me)?;
+                let at = name.parse().map_err(|_| missing("no such backup"))?;
+                let (b, n, file) = crate::schedule::fetch(app, at).await.map_err(|e| E(404, e, Some("not_found")))?;
+                log(app, &me, "server.backup.download", Some(&file), json!({}));
+                let mut resp = Resp::new(b);
+                resp.headers_mut().insert("content-type", "application/octet-stream".parse().unwrap());
+                Ok(with(resp, &[("content-length", &n.to_string()), ("content-disposition", &format!("attachment; filename=\"{file}\""))]))
             }
             "restore" => {
                 owner(&me)?;
@@ -261,6 +271,19 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
             };
             log(app, me, "server.run", None, json!({ "task": task }));
             Ok(out)
+        }
+        ("GET", ["server", "backups"]) => Ok(crate::schedule::view(app)),
+        ("PUT", ["server", "backups"]) => {
+            auth::fresh(app, me, v).await?;
+            crate::schedule::set(app, v).await.map_err(|e| E(400, e, Some("storage_error")))?;
+            let s = crate::schedule::view(app);
+            log(app, me, "server.backups", None, json!({ "enabled": s["enabled"], "minute": s["minute"], "keep": s["keep"], "s3": s["s3"], "newPassphrase": v["passphrase"].as_str().is_some_and(|p| !p.is_empty()) }));
+            Ok(s)
+        }
+        ("POST", ["server", "backups"]) => {
+            crate::schedule::begin(app).map_err(|e| E(409, e, Some("conflict")))?;
+            log(app, me, "server.backups.run", None, json!({}));
+            Ok(crate::schedule::view(app))
         }
         ("GET", ["server", "backup"]) => Ok(job(app)),
         ("POST", ["server", "backup"]) => {

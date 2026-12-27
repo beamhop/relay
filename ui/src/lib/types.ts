@@ -126,3 +126,7 @@ export interface BackupJob {
   /** uploaded files aren't in a backup */
   left: { files: number; bytes: number; storage: "disk" | "s3" };
 }
+export interface DailyBackups {
+  enabled: boolean; minute: number; keep: number; s3: { endpoint: string; region: string; bucket: string; accessKeyId: string; secretSet: boolean }; passphraseSet: boolean;
+  items: { key: string; size: number; at: number }[]; error: string | null; triedAt: number | null; nextAt: number | null; progress: { running: boolean; done: number; total: number };
+}

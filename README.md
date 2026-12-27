@@ -101,6 +101,8 @@ beamhop restore relay.beamhop              # on the new server, before starting 
 **Uploaded files are not part of it.** Files in an S3 bucket stay there and keep working. For files on disk, copy the
 folder shown on the Storage page (`blobs` in the data folder) to the new server yourself.
 
+The Server page also sets up **daily backups to an S3 bucket**: encrypted, with the newest few kept.
+
 What belongs to the machine isn't carried over: port, data folder, threads and proxy settings from the configuration.
 Stop the old relay before the new one takes over its name.
 

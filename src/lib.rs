@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod policy;
 pub mod query;
 pub mod search;
+pub mod schedule;
 pub mod server;
 pub mod settings;
 pub mod store;

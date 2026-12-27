@@ -347,6 +347,7 @@ async fn start(cfg: Config) -> Result<(), String> {
     let (app, writer) = App::open(cfg, tokio::runtime::Handle::current())?;
     crate::backup::remember(&app);
     crate::jobs::start(&app);
+    crate::schedule::start(&app);
     crate::admin::start(&app);
     crate::blossom::start(&app);
     crate::plugins::start(&app);

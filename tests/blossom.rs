@@ -879,6 +879,21 @@ async fn fake_s3() -> (u16, Arc<Mutex<Bucket>>) {
             say(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>".into())
         } else {
             match q.method().as_str() {
+                // several parts put together
+                "POST" if q.uri().query() == Some("uploads=") => say(200, "<R><UploadId>a+b/c</UploadId></R>".into()),
+                "POST" => {
+                    let n = q.body().windows(6).filter(|w| w == b"<Part>").count();
+                    let all: Vec<u8> = (1..=n).flat_map(|i| b.objects.remove(&format!("part-{i}")).unwrap().0).collect();
+                    b.objects.insert(key, (all.into(), "application/octet-stream".into()));
+                    say(200, "<CompleteMultipartUploadResult/>".into())
+                }
+                "PUT" if q.uri().query().is_some() => {
+                    let n = q.uri().query().unwrap().strip_prefix("partNumber=").unwrap().strip_suffix("&uploadId=a%2Bb%2Fc").unwrap().to_string();
+                    b.objects.insert(format!("part-{n}"), (q.body().clone(), String::new()));
+                    let mut r = say(200, Bytes::new());
+                    r.headers_mut().insert("etag", format!("\"{n}\"").parse().unwrap());
+                    r
+                }
                 "PUT" => match h("x-amz-copy-source") {
                     Some(from) => match b.objects.get(from.strip_prefix("/media/").unwrap()).cloned() {
                         Some(o) => {
@@ -1089,4 +1104,66 @@ async fn hidden_files_follow_new_credentials() {
     assert_eq!(v.status, 200, "{}", v.text());
     assert!(v.json()["old"].is_null() && !s3.lock().unwrap().objects.contains_key(&before));
     assert_eq!(as_user(&r, &u, &format!("/{}", sha(&d)), "get").await.body, d);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daily_backups() {
+    let (port, s3) = fake_s3().await;
+    let r = relay(json!({ "limits": { "maxContentLength": 100_000, "maxEventBytes": 200_000, "maxMessageBytes": 250_000 } }), json!({})).await;
+    // enough that doesn't compress for more than one part
+    let mut c = r.connect().await;
+    let mut lines = String::new();
+    for _ in 0..180 {
+        lines += &format!("{}\n", note(&key(1), &(0..90_000).map(|_| (33 + random::<1>()[0] % 90) as char).filter(|c| *c != '"' && *c != '\\').collect::<String>()));
+    }
+    let a = nip98(&r.owner, &r.http("/admin/api/events/import?bypassPolicies=true"), "POST", b"");
+    let p = r.request("POST", "/admin/api/events/import?bypassPolicies=true", &[("Authorization", &a), ("Content-Type", "application/x-ndjson")], lines.as_bytes()).await;
+    assert_eq!(p.json()["imported"], 180, "{}", p.text());
+    let api = async |m: &str, v: Value| r.api(&r.owner, m, "/admin/api/server/backups", v).await;
+    let mut b = bucket(port, None, "secret");
+    b.as_object_mut().unwrap().remove("kind");
+    for (v, why) in [(json!({ "enabled": true, "s3": b }), "passphrase"), (json!({ "enabled": true, "s3": b, "passphrase": "short" }), "8 characters"), (json!({ "enabled": true, "minute": 1440 }), "minute"),
+        (json!({ "enabled": true, "passphrase": "long enough", "s3": { "endpoint": "http://127.0.0.1:1", "bucket": "b", "accessKeyId": "i", "secretAccessKey": "s" } }), "S3")] {
+        let p = api("PUT", v).await;
+        assert!(p.status == 400 && p.json()["error"].as_str().unwrap().contains(why), "{}", p.text());
+    }
+    assert_eq!(api("POST", json!({})).await.status, 409);
+    let p = api("PUT", json!({ "enabled": true, "minute": 200, "keep": 2, "s3": b, "passphrase": "long enough" })).await;
+    let v = p.json();
+    assert!(p.status == 200 && !p.text().contains("long enough") && !p.text().contains("\"secret\"") && v["nextAt"].as_u64().unwrap() > now(), "{v}");
+    // later changes don't need the secrets again
+    assert_eq!(api("PUT", json!({ "keep": 2, "s3": { "endpoint": b["endpoint"], "region": "eu-1", "bucket": "media", "accessKeyId": "id" } })).await.status, 200);
+    let run = async || {
+        assert_eq!(api("POST", json!({})).await.status, 200);
+        loop {
+            let v = api("GET", Value::Null).await.json();
+            if v["progress"]["running"] == false {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    let keys = || s3.lock().unwrap().objects.keys().filter(|k| k.starts_with("beamhop-backups/")).cloned().collect::<Vec<_>>();
+    let v = run().await;
+    assert!(v["error"].is_null() && v["items"][0]["size"].as_u64().unwrap() > 9 << 20, "{v}");
+    assert!(s3.lock().unwrap().log.iter().any(|l| l.starts_with("POST ")), "in parts");
+    // a failure leaves nothing behind and is shown
+    s3.lock().unwrap().fail = vec![403];
+    let v = run().await;
+    assert!(v["error"].as_str().unwrap().contains("403") && keys().len() == 1, "{v}");
+    // only the newest two stay
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        run().await;
+    }
+    let v = api("GET", Value::Null).await.json();
+    assert_eq!((v["items"].as_array().unwrap().len(), keys().len(), &v["error"]), (2, 2, &Value::Null), "{v}");
+    assert_eq!(c.query(json!([{ "limit": 1 }])).await.len(), 1);
+    // and what's there can be restored
+    let path = format!("/admin/api/server/backups/{}", v["items"][0]["at"]);
+    let d = r.api(&r.owner, "GET", &path, Value::Null).await;
+    assert_eq!(d.body.len() as u64, v["items"][0]["size"].as_u64().unwrap());
+    let cfg = beamhop::config::Config { data_dir: r.dir.join("elsewhere"), ..Default::default() };
+    let (h, _) = tokio::task::spawn_blocking(move || beamhop::backup::stage(&cfg, &d.body[..], Some("long enough"), beamhop::backup::Address::Here)).await.unwrap().unwrap();
+    assert_eq!(h.events, 180);
 }

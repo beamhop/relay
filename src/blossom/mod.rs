@@ -6,7 +6,7 @@ mod media;
 mod meta;
 mod mime;
 pub mod place;
-mod s3;
+pub mod s3;
 
 use crate::app::App;
 use crate::config::Config;

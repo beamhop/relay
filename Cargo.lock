@@ -142,7 +142,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "beamhop"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "arc-swap",
  "argon2",

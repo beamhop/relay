@@ -85,6 +85,10 @@ function storageView() {
   if (store.move.running && ++store.move.done >= store.move.total) { store.move.running = false; store.old = null; }
   return { enabled: true, url: "https://relay.example.com", ...store, configured: { kind: "disk", path: "/var/lib/beamhop/blobs" }, files: blobs.length, bytes: blobs.reduce((n, b) => n + b.size, 0), freeBytes: store.main.kind === "disk" ? 61e9 : null, defaultPath: "/var/lib/beamhop/blobs" };
 }
+const daily = {
+  enabled: true, minute: 210, keep: 7, s3: { endpoint: "https://3f1c9e.r2.cloudflarestorage.com", region: "auto", bucket: "relay-backups", accessKeyId: "a81be0c94f", secretSet: true }, passphraseSet: true,
+  items: [1, 2, 3].map((d) => ({ key: `b${d}`, size: 21e6 - d * 3e5, at: START - d * 86400 })), error: null, triedAt: START - 86400, nextAt: START + 40000, progress: { running: false, done: 0, total: 0 },
+};
 let bk = { id: "", running: false, done: 0, total: 0, size: null, error: null };
 function backup() {
   if (bk.running && (bk.done += 13e6) >= bk.total) Object.assign(bk, { running: false, size: 21e6, url: "https://relay.example.com/admin/api/server/backup/00" });
@@ -344,6 +348,9 @@ const routes = [
   ["DELETE", "/server/geoip", () => { server.geoip = { enabled: false, uploaded: false, built: null, type: null }; return server; }, "admins.manage"],
   ["GET", "/server/log", () => ({ items: [["warn", "[blossom] deleting 0f3a… failed, will retry: S3 503"], ["info", "[retention] deleted 1204 events"], ["info", "[server] listening on 0.0.0.0:8000"]].map(([level, text], i) => ({ at: (START - i * 500) * 1000, level, text })) }), "admins.manage"],
   ["POST", "/server/run", ({ body }) => (body.task === "retention" ? { deleted: 12 } : { ok: true }), "admins.manage"],
+  ["GET", "/server/backups", () => daily, "admins.manage"],
+  ["PUT", "/server/backups", ({ body }) => { const { s3, passphrase, currentPassword, ...v } = body; Object.assign(daily, v); if (s3) { const { secretAccessKey, ...r } = s3; daily.s3 = { ...r, secretSet: true }; } if (passphrase) daily.passphraseSet = true; return daily; }, "admins.manage"],
+  ["POST", "/server/backups", () => { daily.items.unshift({ key: `b${now()}`, size: 21e6, at: now() }); return daily; }, "admins.manage"],
   ["GET", "/server/backup", () => backup(), "admins.manage"],
   ["POST", "/server/backup", () => { bk = { id: "00", running: true, done: 0, total: 52e6, size: null, error: null }; return backup(); }, "admins.manage"],
   ["POST", "/server/restore", () => ({ id: "00" }), "admins.manage"],

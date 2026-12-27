@@ -7,6 +7,7 @@ use super::meta::{self, Blob};
 use super::s3::{Payload, S3};
 use super::{E, R, blocking};
 use crate::app::App;
+use crate::config::S3Config;
 use crate::http::Body;
 use crate::server::{Storage, StorageState, free_space};
 use http_body_util::BodyExt;
@@ -146,25 +147,25 @@ fn complete(app: &App, s: Storage) -> Result<Storage, String> {
             }
             Ok(Storage::Disk { path })
         }
-        Storage::S3(mut c) => {
-            for v in [&mut c.endpoint, &mut c.region, &mut c.bucket, &mut c.access_key_id, &mut c.secret_access_key] {
-                *v = v.trim().to_string();
-            }
-            c.endpoint = c.endpoint.trim_end_matches('/').into();
-            c.public_url = c.public_url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
-            if c.secret_access_key.is_empty() {
-                let p = app.blossom.places.load();
-                // only for the same account: a secret must not be sent to another server
-                let known = [Some(&p.main), p.old.as_ref()].into_iter().flatten().find_map(|p| match &p.what {
-                    Storage::S3(o) if o.endpoint.trim_end_matches('/') == c.endpoint && o.access_key_id == c.access_key_id => Some(o.secret_access_key.clone()),
-                    _ => None,
-                });
-                c.secret_access_key = known.ok_or("enter the secret access key")?;
-            }
-            c.check()?;
-            Ok(Storage::S3(c))
-        }
+        Storage::S3(c) => complete_s3(app, c, None).map(Storage::S3),
     }
+}
+/// `also`: other settings whose secret may be used again.
+pub fn complete_s3(app: &App, mut c: S3Config, also: Option<&S3Config>) -> Result<S3Config, String> {
+    for v in [&mut c.endpoint, &mut c.region, &mut c.bucket, &mut c.access_key_id, &mut c.secret_access_key] {
+        *v = v.trim().to_string();
+    }
+    c.endpoint = c.endpoint.trim_end_matches('/').into();
+    c.public_url = c.public_url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    if c.secret_access_key.is_empty() {
+        let p = app.blossom.places.load();
+        // only for the same account: a secret must not be sent to another server
+        let media = [Some(&p.main), p.old.as_ref()].into_iter().flatten().filter_map(|p| if let Storage::S3(o) = &p.what { Some(o) } else { None });
+        let known = also.into_iter().chain(media).find(|o| !o.secret_access_key.is_empty() && o.endpoint.trim_end_matches('/') == c.endpoint && o.access_key_id == c.access_key_id);
+        c.secret_access_key = known.ok_or("enter the secret access key")?.secret_access_key.clone();
+    }
+    c.check()?;
+    Ok(c)
 }
 /// The same files, though perhaps with other credentials.
 fn same(a: &Storage, b: &Storage) -> bool {

@@ -96,6 +96,8 @@ pub struct Admin {
     agents: RwLock<HashMap<String, agents::Agent>>,
     codes: Mutex<HashMap<String, agents::Code>>,
     backup: Mutex<server::Backup>,
+    /// the daily one
+    pub scheduled: crate::schedule::State,
     /// a restore about to be uploaded: id, passphrase, address
     restore: Mutex<Option<(String, String, crate::backup::Address)>>,
     seq: AtomicU64,
@@ -119,7 +121,7 @@ impl Admin {
             secret: secret.try_into().map_err(|_| "bad admin key in the database")?,
             sessions: RwLock::new(store.kv_list::<Session>("session").into_iter().filter(|s| s.1.expires_at > t).collect()),
             used: Default::default(), pending: Default::default(), hashing: tokio::sync::Semaphore::new(1), streams: Default::default(),
-            push: push::Push::new(&vapid)?, agents: RwLock::new(store.kv_list("agent").into_iter().collect()), codes: Default::default(), backup: Default::default(), restore: Default::default(), seq: 0.into(),
+            push: push::Push::new(&vapid)?, agents: RwLock::new(store.kv_list("agent").into_iter().collect()), codes: Default::default(), backup: Default::default(), scheduled: Default::default(), restore: Default::default(), seq: 0.into(),
         })
     }
 }

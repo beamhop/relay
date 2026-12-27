@@ -6,6 +6,7 @@
   import { session } from "../lib/session.svelte";
   import type { BackupJob, ServerView } from "../lib/types";
   import { Action, ask, message, query, withReauth } from "../lib/ui.svelte";
+  import DailyBackup from "./DailyBackup.svelte";
   import Dialog from "./Dialog.svelte";
 
   let { server, onchange }: { server: ServerView; onchange: (v: ServerView) => void } = $props();
@@ -89,6 +90,7 @@
       {#if job.data?.url}<a class="btn sm main" href="{API}/server/backup/{job.data.id}" download onclick={() => setTimeout(job.reload, 1500)}>Download</a>{/if}
       <button type="button" class="btn sm" disabled={act.busy || job.data?.running} onclick={() => (making = true)}>{job.data?.running ? "Working…" : "Back up…"}</button>
     </li>
+    <DailyBackup />
     <li class="item row wrap">
       <div class="grow"><p>Restore a backup</p><p class="hint">Replaces everything on this relay and restarts it. For very large ones, use <code>beamhop restore</code> on the server.</p></div>
       <button type="button" class="btn sm" disabled={act.busy} onclick={() => file.click()}>Choose file…</button><input type="file" accept=".beamhop" hidden aria-label="Backup file" bind:this={file} onchange={() => pick(file.files?.[0])} />

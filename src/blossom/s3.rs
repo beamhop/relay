@@ -48,7 +48,7 @@ fn signature(secret: &str, region: &str, at: &str, canonical: &str) -> (String, 
     (scope, hex(&k))
 }
 /// `20260131T235959Z`
-fn timestamp(t: u64) -> String {
+pub fn timestamp(t: u64) -> String {
     let (days, s) = (t / 86400 + 719_468, t % 86400);
     let (era, doe) = (days / 146_097, days % 146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -106,6 +106,7 @@ impl S3 {
         v
     }
 
+    /// `key` may carry a query, whose parameters must be in order and written as `name=value`.
     fn sign(&self, method: &str, key: &str, headers: &[(&'static str, String)], body: Payload) -> Result<Request<Body>, String> {
         let uri: hyper::Uri = format!("{}/{key}", self.base).parse().map_err(|_| "bad S3 address")?;
         let at = timestamp(now());
@@ -119,7 +120,7 @@ impl S3 {
         signed.sort();
         let names = signed.iter().map(|h| h.0).collect::<Vec<_>>().join(";");
         let lines: String = signed.iter().map(|h| format!("{}:{}\n", h.0, h.1)).collect();
-        let canonical = format!("{method}\n{}\n\n{lines}\n{names}\n{hash}", uri.path());
+        let canonical = format!("{method}\n{}\n{}\n{lines}\n{names}\n{hash}", uri.path(), uri.query().unwrap_or(""));
         let (scope, sig) = signature(&self.cfg.secret_access_key, &self.cfg.region, &at, &canonical);
         let auth = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={sig}", self.cfg.access_key_id);
         let mut r = Request::builder().method(method).uri(uri).header("authorization", auth);
@@ -131,7 +132,7 @@ impl S3 {
             Payload::Bytes(b) => (full(b.clone()), b.len() as u64),
             Payload::File(f, n, _) => (FileBody::new(f.clone(), 0, n).boxed_unsync(), n),
         };
-        if method == "PUT" {
+        if matches!(method, "PUT" | "POST") {
             r = r.header("content-length", n);
         }
         r.body(b).map_err(|e| e.to_string())
@@ -175,7 +176,7 @@ impl S3 {
             _ => fail(r, "HEAD", key).await,
         }
     }
-    async fn delete_key(&self, key: &str) -> Result<(), String> {
+    pub async fn delete_key(&self, key: &str) -> Result<(), String> {
         let r = self.request("DELETE", key, &[], Payload::None, TIMEOUT).await?;
         if r.status().is_success() || r.status() == 404 { Ok(()) } else { fail(r, "DELETE", key).await }
     }
@@ -201,6 +202,43 @@ impl S3 {
             return Err(format!("S3 COPY {from} was denied"));
         }
         Ok(self.head(to).await?.is_some())
+    }
+
+    pub async fn get_key(&self, key: &str) -> Result<Option<Body>, String> {
+        let r = self.request("GET", key, &[], Payload::None, TIMEOUT).await?;
+        match r.status().as_u16() {
+            s if absent(s) => Ok(None),
+            200..=299 => Ok(Some(r.into_body().map_err(std::io::Error::other).boxed_unsync())),
+            _ => fail(r, "GET", key).await,
+        }
+    }
+    async fn begin(&self, key: &str) -> Result<String, String> {
+        let r = self.request("POST", &format!("{key}?uploads="), &[("content-type", mime::OCTETS.into())], Payload::None, TIMEOUT).await?;
+        if !r.status().is_success() {
+            return fail(r, "POST", key).await;
+        }
+        let b = text(r).await;
+        let id = b.split_once("<UploadId>").and_then(|b| b.1.split_once("</UploadId>")).ok_or("S3 gave no upload id")?.0.replace("&amp;", "&");
+        Ok(id.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect())
+    }
+    async fn part(&self, key: &str, id: &str, n: usize, b: &Bytes) -> Result<String, String> {
+        let r = self.request("PUT", &format!("{key}?partNumber={n}&uploadId={id}"), &[], Payload::Bytes(b), TIMEOUT + Duration::from_secs(b.len() as u64 >> 17)).await?;
+        if !r.status().is_success() {
+            return fail(r, "PUT", key).await;
+        }
+        r.headers().get("etag").and_then(|e| e.to_str().ok()).map(String::from).ok_or_else(|| "S3 gave no ETag for a part".into())
+    }
+    async fn complete(&self, key: &str, id: &str, tags: &[String]) -> Result<(), String> {
+        let parts: String = tags.iter().enumerate().map(|(i, t)| format!("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, t.replace('&', "&amp;").replace('<', "&lt;"))).collect();
+        let b = Bytes::from(format!("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{parts}</CompleteMultipartUpload>"));
+        let r = self.request("POST", &format!("{key}?uploadId={id}"), &[("content-type", "application/xml".into())], Payload::Bytes(&b), TIMEOUT * 10).await?;
+        let status = r.status();
+        // this can fail with status 200, or succeed at a try whose answer got lost
+        let b = text(r).await;
+        if (status.is_success() && !b.contains("<Error>")) || (b.contains("NoSuchUpload") && self.head(key).await?.is_some()) {
+            return Ok(());
+        }
+        Err(format!("S3 could not put {key} together: {status} {}", b.chars().take(300).collect::<String>()))
     }
 
     pub async fn put(&self, sha: &str, thumb: bool, hidden: bool, body: Payload<'_>, kind: &str) -> Result<(), String> {
@@ -272,6 +310,72 @@ impl S3 {
             return Err("the bucket returned something else than what was written".into());
         }
         self.delete_key(&key).await
+    }
+}
+
+/// An object of unknown size, written in parts from a thread that may block. Holds one part in memory.
+pub struct Parts {
+    s3: Arc<S3>,
+    key: String,
+    max: usize,
+    rt: tokio::runtime::Handle,
+    buf: Vec<u8>,
+    id: Option<String>,
+    tags: Vec<String>,
+    size: u64,
+}
+impl Parts {
+    pub fn new(s3: Arc<S3>, key: String, max: usize, rt: tokio::runtime::Handle) -> Parts {
+        Parts { s3, key, max, rt, buf: Vec::new(), id: None, tags: vec![], size: 0 }
+    }
+    fn send(&mut self) -> Result<(), String> {
+        let id = match self.id.clone() {
+            Some(i) => i,
+            None => self.id.insert(self.rt.block_on(self.s3.begin(&self.key))?).clone(),
+        };
+        let b = Bytes::from(std::mem::take(&mut self.buf));
+        self.tags.push(self.rt.block_on(self.s3.part(&self.key, &id, self.tags.len() + 1, &b))?);
+        Ok(())
+    }
+    /// Returns the object's size once it's there as a whole.
+    pub fn finish(mut self) -> Result<u64, String> {
+        let r = (|| {
+            if self.id.is_none() {
+                let b = Bytes::from(std::mem::take(&mut self.buf));
+                self.rt.block_on(self.s3.put_key(&self.key, Payload::Bytes(&b), mime::OCTETS))?;
+            } else {
+                self.send()?;
+                self.rt.block_on(self.s3.complete(&self.key, self.id.as_ref().unwrap(), &self.tags))?;
+            }
+            match self.rt.block_on(self.s3.head(&self.key))? {
+                Some(n) if n.is_none_or(|n| n == self.size) => Ok(self.size),
+                _ => Err(format!("{} is not in the bucket as it should be", self.key)),
+            }
+        })();
+        if r.is_err() {
+            self.abort();
+        }
+        r
+    }
+    /// Parts already sent would go on costing money.
+    pub fn abort(self) {
+        if let Some(id) = &self.id {
+            let _ = self.rt.block_on(self.s3.delete_key(&format!("{}?uploadId={id}", self.key)));
+        }
+    }
+}
+impl std::io::Write for Parts {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() == self.max {
+            self.send().map_err(std::io::Error::other)?;
+        }
+        let n = b.len().min(self.max - self.buf.len());
+        self.buf.extend_from_slice(&b[..n]);
+        self.size += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

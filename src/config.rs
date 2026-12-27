@@ -179,7 +179,7 @@ impl Config {
         }
         for (k, _) in &vars {
             if let Some(n) = k.strip_prefix("BEAMHOP_") {
-                if n != "CONFIG" && !ENV.iter().any(|e| e.0 == n) {
+                if !matches!(n, "CONFIG" | "PASSPHRASE") && !ENV.iter().any(|e| e.0 == n) {
                     crate::log::warn("config", &format!("unknown variable {k} ignored"));
                 }
             }
