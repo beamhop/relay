@@ -101,6 +101,12 @@ async fn until(what: &str, f: impl Fn() -> bool) {
     }
     panic!("{what}");
 }
+#[cfg(not(target_os = "linux"))]
+fn anon_kb(pid: u32) -> u64 {
+    let o = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().parse().unwrap()
+}
+#[cfg(target_os = "linux")]
 fn anon_kb(pid: u32) -> u64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     s.lines().find_map(|l| l.strip_prefix("RssAnon:")).unwrap().trim().trim_end_matches(" kB").parse().unwrap()

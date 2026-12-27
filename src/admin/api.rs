@@ -1074,6 +1074,8 @@ async fn misc(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) 
         }
         ("GET", ["audit"]) => {
             me.need("audit.view")?;
+            // entries still on their way to the disk belong here too
+            let _ = app.writer.run(|_| Ok(())).await;
             let limit = page(r, 50, 200).0;
             let (actor, action, target) = (r.param("actor"), r.param("action"), r.param("target"));
             let before = r.param_as::<u64>("before").map(|b| format!("{b:016}"));
