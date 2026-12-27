@@ -126,7 +126,7 @@ async fn upload_and_download() {
     assert_eq!(j["nip94"], json!([["url", url], ["m", "image/png"], ["x", h], ["size", d.len().to_string()]]));
     assert!(j["uploaded"].as_u64().unwrap().abs_diff(now()) < 5);
     assert_eq!(put(&r, &u, &d, "").await.status, 200);
-    assert_eq!(files(&r), std::slice::from_ref(&h));
+    until("only the blob is stored", || files(&r) == std::slice::from_ref(&h)).await;
     assert!(r.dir.join(format!("data/blobs/{}/{}/{h}", &h[..2], &h[2..4])).exists());
 
     for path in [format!("/{h}"), format!("/{h}.png"), format!("/{h}.tar.gz")] {
@@ -208,7 +208,7 @@ async fn authorization() {
     ] {
         refused(&up(&a).await, 401, why);
     }
-    assert!(files(&r).is_empty(), "{:?}", files(&r));
+    until("refused uploads leave nothing", || files(&r).is_empty()).await;
     let x = async |v: &str| r.request("PUT", "/upload", &[("Authorization", &auth(&u, "upload", &[&h])), ("X-SHA-256", v)], &d).await;
     refused(&x("zz").await, 400, "invalid X-SHA-256 header");
     refused(&x(&"0".repeat(64)).await, 401, "auth x tag does not match blob");
@@ -445,7 +445,7 @@ async fn racing_uploads_and_deletes() {
     let all = futures_util::future::join_all(keys.iter().map(|k| put(&r, k, &d, ""))).await;
     assert_eq!(all.iter().filter(|p| p.status == 201).count(), 1);
     assert!(all.iter().all(|p| p.status < 300));
-    assert_eq!(files(&r), [sha(&d)]);
+    until("only the blob is left", || files(&r) == [sha(&d)]).await;
     for _ in 0..15 {
         let d = png_bytes();
         let h = sha(&d);

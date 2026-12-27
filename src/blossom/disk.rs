@@ -141,7 +141,10 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
     let dir = root.join("tmp");
     std::fs::create_dir_all(&dir)?;
     let mut n = 0;
-    for f in std::fs::read_dir(dir)?.flatten() {
+    // the file `Place::check` writes ends up in a folder no blob can have, as h isn't a hex digit
+    let checks = path(root, "check-");
+    let checks = std::fs::read_dir(checks.parent().unwrap()).into_iter().flatten();
+    for f in std::fs::read_dir(dir)?.chain(checks).flatten() {
         n += std::fs::remove_file(f.path()).is_ok() as usize;
     }
     Ok(n)
@@ -255,7 +258,11 @@ mod tests {
         remove(&root, &g.sha).unwrap();
         assert!(FileBody::open(&p, None, None).unwrap().is_none());
         let _t = Temp::new(&root).unwrap();
-        assert_eq!(sweep(&root).unwrap(), 1);
+        // a storage check cut short, next to a blob that stays
+        store_bytes(&root, "check-0123456789ab", b"ok").unwrap();
+        store_bytes(&root, &g.sha, b"blob").unwrap();
+        assert_eq!(sweep(&root).unwrap(), 2);
+        assert!(p.exists() && !path(&root, "check-0123456789ab").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
