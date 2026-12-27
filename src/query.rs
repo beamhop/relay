@@ -17,15 +17,20 @@ type Task = Box<dyn FnOnce() + Send>;
 pub struct Pool {
     q: Mutex<(VecDeque<Task>, bool)>,
     cv: Condvar,
+    threads: std::sync::atomic::AtomicUsize,
 }
 impl Pool {
     pub fn start(threads: usize) -> Arc<Pool> {
         let p = Arc::new(Pool::default());
-        for i in 0..threads {
-            let p = p.clone();
+        p.grow(threads);
+        p
+    }
+    /// Sees to it that there are at least so many threads.
+    pub fn grow(self: &Arc<Self>, threads: usize) {
+        for i in self.threads.fetch_max(threads, std::sync::atomic::Ordering::Relaxed)..threads {
+            let p = self.clone();
             std::thread::Builder::new().name(format!("query-{i}")).stack_size(1 << 20).spawn(move || p.work()).expect("query thread");
         }
-        p
     }
     fn work(&self) {
         loop {
@@ -122,7 +127,9 @@ pub fn run(app: &Arc<App>, conn: Arc<Conn>, mut r: Box<Req>) {
                 Page { sub, bytes: done(bytes, &r.name, false), events, snapshot: r.max_evid.unwrap_or(0), rest: None }
             }
             Err(e) => {
-                crate::log::error("query", &e.to_string());
+                if app.store.remote().and_then(|p| p.trouble()).is_none() {
+                    crate::log::error("query", &e.to_string());
+                }
                 Page { sub, bytes: done(Vec::new(), &r.name, true), events: 0, snapshot: u64::MAX, rest: None }
             }
         };

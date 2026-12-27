@@ -231,6 +231,60 @@ pub async fn storage(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) ->
     Ok(place::view(app))
 }
 
+pub async fn database(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> R {
+    use crate::database::{self as db, Existing};
+    owner(me)?;
+    let fail = |e: String| E(400, e, Some("database_error"));
+    let target = || {
+        let was = db::state(&app.store).target;
+        match v["url"].as_str().map(str::trim).filter(|u| !u.is_empty()) {
+            Some(u) => {
+                let schema = v["schema"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("beamhop");
+                Ok(crate::pg::Target { url: u.into(), schema: schema.into() }.complete(was.as_ref()))
+            }
+            None => was.ok_or_else(|| bad("the address of the database is missing")),
+        }
+    };
+    let a = app.clone();
+    match (m, p) {
+        ("GET", ["database"]) => {}
+        ("POST", ["database", "test"]) => {
+            let t = target()?;
+            return tokio::task::spawn_blocking(move || db::test(&a, t)).await.map_err(|e| E(500, e.to_string(), None))?.map_err(fail);
+        }
+        ("PUT", ["database"]) => {
+            auth::fresh(app, me, v).await?;
+            let existing = match v["existing"].as_str() {
+                None => Existing::Refuse,
+                Some("erase") => Existing::Erase,
+                Some("merge") => Existing::Merge,
+                _ => return Err(bad("existing must be erase or merge")),
+            };
+            let switch = v["switch"] != false;
+            match v["to"].as_str() {
+                Some("postgres") => {
+                    let t = target()?;
+                    let shown = t.shown();
+                    tokio::spawn(async move { db::to_postgres(&a, t, existing, switch).await }).await.map_err(|e| E(500, e.to_string(), None))?.map_err(fail)?;
+                    log(app, me, "database.move", None, json!({ "to": shown, "switch": switch, "existing": v["existing"] }));
+                }
+                Some("builtin") => {
+                    let force = v["force"] == true;
+                    tokio::spawn(async move { db::to_builtin(&a, switch, force).await }).await.map_err(|e| E(500, e.to_string(), None))?.map_err(fail)?;
+                    log(app, me, "database.move", None, json!({ "to": "builtin", "switch": switch, "force": force }));
+                }
+                _ => return Err(bad("to must be postgres or builtin")),
+            }
+        }
+        ("POST", ["database", "stop"]) => {
+            db::stop(app).await?;
+            log(app, me, "database.stop", None, json!({}));
+        }
+        _ => return Err(api::no_route()),
+    }
+    Ok(db::view(app))
+}
+
 pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> R {
     owner(me)?;
     match (m, p) {
@@ -299,7 +353,7 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
                     return Err(E(409, "a backup is already being made".into(), Some("conflict")));
                 }
                 sweep(app, Duration::ZERO);
-                *j = Backup { id: id.clone(), running: true, total: app.store.size_bytes(), ..Default::default() };
+                *j = Backup { id: id.clone(), running: true, total: app.store.local_bytes(), ..Default::default() };
             }
             log(app, me, "server.backup", None, json!({ "encrypted": pass.is_some() }));
             let a = app.clone();

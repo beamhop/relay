@@ -1,6 +1,6 @@
 # How it works
 
-One process, one port, one LMDB database. The numbers behind these choices are in [BENCHMARKS.md](BENCHMARKS.md).
+One process, one port, one LMDB database (events can live in Postgres instead). The numbers behind these choices are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Threads
 
@@ -76,6 +76,28 @@ Uploads can move to another folder or bucket while the relay runs. New files go 
 stays as a fallback for reads. A background task then takes each file under its lock, copies it, checks the copy's hash
 and only then deletes the original, so stopping at any point loses nothing and the move continues after a restart. A
 switch waits for uploads that are just being stored, so no file ends up recorded but in neither place.
+
+## Events in Postgres (`pg.rs`, `database.rs`)
+
+Only events move; `kv`, `terms` and `seen` stay in LMDB. `Snap` and `WTx` decide once per use where events come from. Both
+databases hold the same records under the same event numbers, so running queries, live subscriptions and the search
+index carry over a switch.
+
+- **Tables**: `event` (record plus the 8-byte keys of the indexes above), `tag`, `tomb`, and `meta`, one row with the next
+  number, the count and the lease. Statements are sent with their types and nothing is prepared, as poolers need it.
+- **One writer**: every transaction updates `meta` where the lease is still its own, or fails. A lease that wasn't renewed
+  for 45 seconds is free; the same installation gets its own back at once after a crash.
+- **Writes**: a batch reads all it needs in one round trip, decides in memory, and is sent as one transaction. If the
+  connection ends during the commit, the batch number in `meta` tells whether it went through. Events and other
+  changes don't share a batch there, so an outage only fails what needs events. For those that need both (groups),
+  Postgres commits first.
+- **Queries** fetch a page of at most 200 events per slice and filter, down to a whole second.
+- **Moving**: event numbers are compared in blocks of 65,536 by count and sums; blocks that differ are compared number by
+  number, and only the difference is copied. Deletions meanwhile are noted in a journal and repeated. The last few
+  changes are copied between two write transactions, and then the switch is flipped. Interrupted copies go on after a
+  restart.
+- **History**: a random `lineage` tells whether two databases belong together. It changes on a restore, and when Postgres is
+  given up, because the numbers mean different events from then on.
 
 ## Agents (`admin/mcp.rs`, `admin/agents.rs`)
 

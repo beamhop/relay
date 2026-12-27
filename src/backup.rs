@@ -214,6 +214,8 @@ pub fn same_config(app: &App) -> Result<(), String> {
 /// bytes of the database are done.
 pub fn write<W: Write>(app: &App, to: W, pass: Option<&str>, mut seen: impl FnMut(u64)) -> Result<W, String> {
     let e = |e: std::io::Error| format!("the backup could not be written: {e}");
+    // events that are kept elsewhere come along too
+    crate::database::bring_home(app)?;
     let cfg = app.cfg();
     let overrides = Overrides::load(&app.store);
     let st: StorageState = app.store.kv_get("server", "storage").unwrap_or_default();
@@ -226,7 +228,7 @@ pub fn write<W: Write>(app: &App, to: W, pass: Option<&str>, mut seen: impl FnMu
         Storage::S3(s) => ("s3", s.bucket.clone()),
     };
     let head = Header {
-        version: crate::app::VERSION.into(), created_at: now(), relay: crate::util::npub(&app.pubkey), name: app.settings().info.name.clone(), url: url.clone(), events: app.store.len(), files, file_bytes,
+        version: crate::app::VERSION.into(), created_at: now(), relay: crate::util::npub(&app.pubkey), name: app.settings().info.name.clone(), url: url.clone(), events: app.store.local_len(), files, file_bytes,
         storage: storage.into(), place, salt: salt.clone(),
     };
     let head = serde_json::to_string(&head).map_err(|e| e.to_string())? + "\n";
@@ -460,12 +462,16 @@ fn settle(cfg: &Config, dir: &Path, h: &Header, c: Carry, address: Address) -> R
     let owners: Vec<_> = owners.into_iter().map(|o| (o, users.edit(&o, |u| u.role = Some(crate::users::Role::Owner)))).collect();
     let sessions: Vec<String> = store.kv_list::<Value>("session").into_iter().map(|s| s.0).collect();
     let pushes: Vec<String> = store.kv_list::<Value>("push").into_iter().map(|s| s.0).collect();
+    if crate::database::state(&store).active {
+        notes.push("The old server kept its events in a Postgres database. They are in the backup, and in the built-in database here; move them on the Storage page if you like.".into());
+    }
     let (w, thread) = Writer::start(store.clone(), false);
     let r = w.run_blocking(move |w| {
         w.kv_put("server", "secret", &c.secret)?;
         w.kv_put("server", "config", &over)?;
         if st.main.is_some() || st.old.is_some() { w.kv_put("server", "storage", &st)? } else { w.kv_del("server", "storage").map(|_| ())? }
         owners.iter().try_for_each(|(k, u)| crate::users::persist(w, k, u))?;
+        crate::database::forget(w)?;
         // everyone signs in again
         sessions.iter().try_for_each(|s| w.kv_del("session", s).map(|_| ()))?;
         pushes.iter().try_for_each(|s| w.kv_del("push", s).map(|_| ()))

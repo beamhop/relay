@@ -4,7 +4,7 @@
 //! skipped when read. Queries walk the rarest term's list newest first and check the other terms on the event itself.
 use crate::event::{Ev, EventRef};
 use crate::filter::Filter;
-use crate::store::{Emit, RTxn, Res, Store, WTx};
+use crate::store::{Emit, Snap, Res, Store, WTx};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::time::Instant;
@@ -204,7 +204,7 @@ pub fn index_some(w: &mut WTx, max: usize) -> Res<usize> {
 }
 
 /// Best matches of a search filter, most relevant first. Gives up looking for more at `deadline`.
-pub fn search(s: &Store, t: &RTxn, f: &Filter, limit: usize, deadline: Instant, mut visible: impl FnMut(EventRef) -> bool, mut emit: impl FnMut(EventRef) -> Emit) -> Res<()> {
+pub fn search(s: &Store, t: &Snap, f: &Filter, limit: usize, deadline: Instant, mut visible: impl FnMut(EventRef) -> bool, mut emit: impl FnMut(EventRef) -> Emit) -> Res<()> {
     let Some(query) = f.search.as_deref().filter(|q| !q.is_empty() && !f.is_empty()) else { return Ok(()) };
     // chunks of the rarest term
     let mut best: Option<Vec<(u64, &[u8])>> = None;
@@ -212,7 +212,7 @@ pub fn search(s: &Store, t: &RTxn, f: &Filter, limit: usize, deadline: Instant, 
         let mut chunks = Vec::new();
         let lo = if expands(term) { term.as_bytes().to_vec() } else { key(term, 0) };
         let cap = best.as_ref().map_or(20_000, |b: &Vec<_>| b.len());
-        for r in s.terms.prefix_iter(t, if expands(term) { &lo } else { &lo[..term.len() + 1] })? {
+        for r in s.terms.prefix_iter(&t.t, if expands(term) { &lo } else { &lo[..term.len() + 1] })? {
             let (k, v) = r?;
             chunks.push((key_evid(k), v));
             if chunks.len() > cap {
@@ -229,37 +229,42 @@ pub fn search(s: &Store, t: &RTxn, f: &Filter, limit: usize, deadline: Instant, 
     let mut found: Vec<(f32, u64)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut evids = Vec::new();
-    'outer: for (first, v) in chunks {
+    let mut chunks = chunks.into_iter();
+    let mut more = true;
+    while more && found.len() < want && Instant::now() <= deadline {
+        // a few at a time: a remote database is asked for all of them at once
         evids.clear();
-        decode(first, v, &mut evids);
-        for &e in evids.iter().rev() {
-            if !seen.insert(e) {
-                continue;
+        while evids.len() < 64 {
+            let Some((first, v)) = chunks.next() else {
+                more = false;
+                break;
+            };
+            let from = evids.len();
+            decode(first, v, &mut evids);
+            evids[from..].reverse();
+        }
+        evids.retain(|e| seen.insert(*e));
+        for some in evids.chunks(256) {
+            if found.len() >= want || Instant::now() > deadline {
+                break;
             }
-            if seen.len() & 63 == 0 && Instant::now() > deadline {
-                break 'outer;
-            }
-            let Some(r) = s.load(t, e)? else { continue };
-            if !f.matches(r) || !visible(r) {
-                continue;
-            }
-            let Some(ev) = r.parse() else { continue };
-            let sc = score(&text_of(&ev), query);
-            if sc > 0.0 {
-                found.push((sc, e));
-                if found.len() >= want {
-                    break 'outer;
+            s.each(t, some, |e, r| {
+                if found.len() >= want || !f.matches(r) || !visible(r) {
+                    return;
                 }
-            }
+                let Some(ev) = r.parse() else { return };
+                let sc = score(&text_of(&ev), query);
+                if sc > 0.0 {
+                    found.push((sc, e));
+                }
+            })?;
         }
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-    for (_, e) in found.into_iter().take(limit) {
-        if let Some(r) = s.load(t, e)? {
-            emit(r);
-        }
-    }
-    Ok(())
+    let best: Vec<u64> = found.into_iter().take(limit).map(|f| f.1).collect();
+    s.each(t, &best, |_, r| {
+        emit(r);
+    })
 }
 
 /// Bound helper kept here so `store` doesn't need to know the key layout.

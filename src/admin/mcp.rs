@@ -128,11 +128,18 @@ const TOOLS: &[Tool] = &[
     t("run_daily_backup", Write, "admins.manage", "POST", "server/backups", &[], "Makes the daily backup now. Follow it with get_daily_backups."),
     t("install_location_database", Write, "admins.manage", "POST", "server/geoip", &[("url!", "string", "https address of a GeoLite2 or DB-IP city .mmdb file, not compressed")], "Sets the database that turns addresses into countries."),
     t("remove_location_database", Write, "admins.manage", "DELETE", "server/geoip", &[], "Removes it again."),
+    t("get_database", Read, "admins.manage", "GET", "database", &[], "Where events are kept, the built-in database or Postgres, and how far a move between them is."),
+    t("test_database", Sensitive, "admins.manage", "POST", "database/test", &[("url", "string", PG_URL), ("schema", "string", "beamhop if left out")], "Connects to a Postgres database, writes and undoes, and says what it holds. Changes nothing."),
+    t("move_database", Sensitive, "admins.manage", "PUT", "database", &[("to!", "postgres|builtin", ""), ("url", "string", PG_URL), ("schema", "string", "beamhop if left out"), ("switch", "boolean", "false only copies; the relay goes on with the database it has"),
+        ("existing", "erase|merge", "needed if the database holds another relay's events: delete them, or take them over"), ("force", "boolean", "use the built-in database although Postgres can't be reached; events only stored there are lost")],
+        "Copies all events to the other database while the relay runs, then uses it. Try test_database first, and follow it with get_database."),
+    t("stop_database_move", Write, "admins.manage", "POST", "database/stop", &[], "Stops copying events. The relay goes on with the database it has."),
     t("get_storage", Read, "admins.manage", "GET", "storage", &[], "Where uploaded files are kept, free space, and how far a move is."),
     t("test_storage", Sensitive, "admins.manage", "POST", "storage/test", &[("storage!", "object", STORAGE)], "Writes, reads and deletes a small file there. Changes nothing."),
     t("change_storage", Sensitive, "admins.manage", "PUT", "storage", &[("storage!", "object", STORAGE), ("move", "boolean", "also move the files that are already stored")], "Uses another place for uploads from now on."),
     t("move_files", Write, "admins.manage", "POST", "storage/{action}", &[("action!", "move|stop", "")], "Starts or stops moving files left in the previous storage."),
 ];
+const PG_URL: &str = "postgres://user:password@host/database, with ?sslmode=require or verify-full if it's not on this machine; left out: the one used before";
 const STORAGE: &str = "{kind: \"disk\", path} or {kind: \"s3\", endpoint, region, bucket, accessKeyId, secretAccessKey, publicUrl or null}; the secret can be left empty if this bucket's account is already in use";
 
 impl Tool {

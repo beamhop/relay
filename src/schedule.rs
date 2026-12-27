@@ -128,7 +128,7 @@ pub fn begin(app: &Arc<App>) -> Result<(), String> {
         if s.running {
             return Err("a backup is already being made".into());
         }
-        *s = Progress { running: true, done: 0, total: app.store.size_bytes() };
+        *s = Progress { running: true, done: 0, total: app.store.local_bytes() };
     }
     let app = app.clone();
     tokio::spawn(async move {
@@ -171,7 +171,7 @@ async fn one(app: &Arc<App>, p: &Plan, t: u64) -> Result<Made, String> {
     let (a, k, pass, rt) = (app.clone(), key.clone(), p.passphrase.clone(), tokio::runtime::Handle::current());
     let size = tokio::task::spawn_blocking(move || {
         // as S3 takes 10,000 parts at most
-        let part = ((a.store.size_bytes() / 4 * 5 + (4 << 30)) / 9500).max(8 << 20) as usize;
+        let part = ((a.store.local_bytes().max(a.store.size_bytes()) / 4 * 5 + (4 << 30)) / 9500).max(8 << 20) as usize;
         let mut to = Parts::new(s3, k, part, rt);
         let r = crate::backup::write(&a, &mut to, Some(&pass), |n| a.admin.scheduled.lock().done = n).map(drop);
         match r {

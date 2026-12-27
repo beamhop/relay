@@ -471,7 +471,9 @@ impl Groups {
         let key = self.key(&g.id);
         let fs = vec![Filter::all().with_tag(b'h', vec![key]), Filter::kinds(&META).with_authors(&[self.relay]).with_tag(b'd', vec![key])];
         // reads the last committed state: nothing newer can exist, this thread is the only writer
-        for e in w.store.query_events(fs, u32::MAX)? {
+        let evs = w.store.query_events(fs, u32::MAX)?;
+        w.warm(&evs.iter().map(|e| *e.view().id()).collect::<Vec<_>>(), &[])?;
+        for e in evs {
             w.delete_id(e.view().id(), false)?;
         }
         for pk in g.members.keys() {

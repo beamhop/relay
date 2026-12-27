@@ -18,6 +18,7 @@ pub fn start(app: &Arc<App>) {
             t.tick().await;
             n += 1;
             a.metrics.tick();
+            crate::database::tick(&a, n);
             if n.is_multiple_of(5) {
                 drop(flush_seen(&a));
             }
@@ -68,6 +69,9 @@ pub fn flush_seen(app: &App) -> tokio::sync::oneshot::Receiver<()> {
     rx
 }
 fn purge_expired(app: &App) {
+    if app.store.remote().is_some_and(|p| p.trouble().is_some()) {
+        return;
+    }
     app.writer.submit(|w| w.purge_expired(now(), 5000).map(|_| ()), |_| {});
 }
 
@@ -127,7 +131,7 @@ pub async fn retention(app: &Arc<App>) -> usize {
             let over = app.pool.call(move || {
                 let mut v = Vec::new();
                 if let Ok(t) = store.read() {
-                    if let Ok(it) = store.seen.iter(&t) {
+                    if let Ok(it) = store.seen.iter(&t.t) {
                         for (k, b) in it.flatten() {
                             if crate::store::decode_seen(b).2 > max as u64 {
                                 v.extend(<Key32>::try_from(k).ok().filter(|k| !ex.contains(k)));

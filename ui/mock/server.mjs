@@ -85,6 +85,21 @@ function storageView() {
   if (store.move.running && ++store.move.done >= store.move.total) { store.move.running = false; store.old = null; }
   return { enabled: true, url: "https://relay.example.com", ...store, configured: { kind: "disk", path: "/var/lib/beamhop/blobs" }, files: blobs.length, bytes: blobs.reduce((n, b) => n + b.size, 0), freeBytes: store.main.kind === "disk" ? 61e9 : null, defaultPath: "/var/lib/beamhop/blobs" };
 }
+const db = { engine: "lmdb", events: 8_412_907, bytes: 9.8e9, builtin: { events: 8_412_907, bytes: 9.8e9 }, postgres: null, trouble: null, copiedAt: null, move: { running: false, to: null, switch: true, phase: "", done: 0, total: 0, startedAt: 0, error: null } };
+function databaseView() {
+  const m = db.move;
+  if (m.running && (m.done += 700_000) >= m.total) {
+    Object.assign(m, { running: false, done: m.total });
+    db.copiedAt = Math.floor(Date.now() / 1000);
+    if (m.switch) db.engine = m.to === "postgres" ? "postgres" : "lmdb";
+  }
+  return db;
+}
+function moveDatabase({ body }) {
+  if (body.url) db.postgres = { url: body.url.replace(/:[^:@/]*@/, "@"), schema: body.schema || "beamhop", passwordSet: true, tls: "verified" };
+  db.move = { running: true, to: body.to, switch: body.switch !== false, phase: "copying", done: 0, total: body.to === "postgres" ? 8_412_907 : 2_100_000, startedAt: Math.floor(Date.now() / 1000), error: null };
+  return db;
+}
 const daily = {
   enabled: true, minute: 210, keep: 7, s3: { endpoint: "https://3f1c9e.r2.cloudflarestorage.com", region: "auto", bucket: "relay-backups", accessKeyId: "a81be0c94f", secretSet: true }, passphraseSet: true,
   items: [1, 2, 3].map((d) => ({ key: `b${d}`, size: 21e6 - d * 3e5, at: START - d * 86400 })), error: null, triedAt: START - 86400, nextAt: START + 40000, progress: { running: false, done: 0, total: 0 },
@@ -337,6 +352,10 @@ const routes = [
   ["POST", "/agents/keys", ({ body }) => { const a = agent(body.name, "key", ME, body.access === "write", body.sensitive, null); agents.unshift(a); return { key: `bhk_${a.id}_${hex(a.id)}`, item: a }; }],
   ["GET", "/agents", ({ q }) => ({ enabled: !!people[0].mcp, url: "https://relay.example.com/mcp", items: agents.filter((a) => q.get("all") || a.pubkey === ME) })],
   ["DELETE", "/agents/:id", ({ p }) => { agents = agents.filter((a) => a.id !== p.id); return { ok: true }; }],
+  ["GET", "/database", () => databaseView(), "admins.manage"],
+  ["POST", "/database/test", ({ body }) => ({ ok: true, ms: 4, server: "PostgreSQL 17.2", tls: "verified", holds: body.schema === "other" ? { own: false, relay: "npub1other", events: 51_200, busy: false } : null }), "admins.manage"],
+  ["PUT", "/database", moveDatabase, "admins.manage"],
+  ["POST", "/database/stop", () => { db.move.running = false; return db; }, "admins.manage"],
   ["GET", "/storage", () => storageView(), "admins.manage"],
   ["POST", "/storage/test", () => ({ ok: true, ms: 48 }), "admins.manage"],
   ["PUT", "/storage", ({ body }) => { const { secretAccessKey, ...main } = body.storage; store.old = store.main; store.main = { ...main, ...(main.kind === "s3" && { secretSet: true }) }; store.move = { running: body.move, done: 0, total: blobs.length, bytes: 0, failed: 0, error: null }; return storageView(); }, "admins.manage"],

@@ -49,6 +49,8 @@ jpeg-decoder = { version = "0.3", default-features = false }
 memmap2 = "0.9"
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 
 [lints.clippy]
 collapsible_if = "allow"

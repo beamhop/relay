@@ -102,6 +102,17 @@ export interface StorageView {
   enabled: boolean; url: string; main: Storage; old: Storage | null; configured: Storage; files: number; bytes: number; freeBytes: number | null; defaultPath: string;
   move: { running: boolean; done: number; total: number; bytes: number; failed: number; error: string | null };
 }
+/** what a tested Postgres database holds */
+export interface Holds { own: boolean; relay: string; events: number; busy: boolean }
+export type Tls = "verified" | "unverified" | "none";
+export interface DatabaseTest { ms: number; server: string; tls: Tls; holds: Holds | null }
+export interface DatabaseView {
+  engine: "lmdb" | "postgres"; events: number; bytes: number; builtin: { events: number; bytes: number };
+  postgres: { url: string; schema: string; passwordSet: boolean; tls: Tls | null } | null;
+  /** why the database in use can't be reached */
+  trouble: string | null; copiedAt: number | null;
+  move: { running: boolean; to: "postgres" | "builtin" | null; switch: boolean; phase: "comparing" | "merging" | "copying" | "indexing" | "finishing" | ""; done: number; total: number; startedAt: number; error: string | null };
+}
 export interface ServerView {
   /** this server's own address, whatever the panel says */
   url: string; events: number; beforeRestore: boolean;

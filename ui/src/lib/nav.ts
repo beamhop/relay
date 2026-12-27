@@ -21,7 +21,7 @@ export const NAV: NavItem[][] = [
   ],
   [
     { to: "/settings", label: "Settings", icon: "settings", perm: "settings.view", words: "access limits moderation retention word filters" },
-    { to: "/storage", label: "Storage", icon: "storage", perm: "admins.manage", words: "blossom files s3 bucket r2 minio folder disk move" },
+    { to: "/storage", label: "Storage", icon: "storage", perm: "admins.manage", words: "blossom files s3 bucket r2 minio folder disk move database postgres postgresql lmdb migrate events" },
     { to: "/server", label: "Server", icon: "system", perm: "admins.manage", words: "address url proxy metrics token log backup daily scheduled restore import move migrate maintenance geoip location database" },
     { to: "/agents", label: "Agents", icon: "agents", words: "mcp ai claude assistant api key token oauth connect" },
     { to: "/plugins", label: "Plugins", icon: "plugins", perm: "plugins.view", words: "extensions wasm" },

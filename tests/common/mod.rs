@@ -45,7 +45,23 @@ impl Relay {
         std::fs::create_dir_all(&dir).unwrap();
         let mut r = Relay { child: None, port, dir, owner: key(OWNER), env: env.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
         r.boot().await;
+        r.to_postgres().await;
         r
+    }
+    /// With BEAMHOP_TEST_ENGINE=postgres, every test keeps its events there.
+    async fn to_postgres(&self) {
+        let (Ok("postgres"), Ok(url)) = (std::env::var("BEAMHOP_TEST_ENGINE").as_deref(), std::env::var("BEAMHOP_TEST_POSTGRES")) else { return };
+        let schema = format!("t{}", hex(&beamhop::util::random::<8>()));
+        let v = self.api(&self.owner, "PUT", "/admin/api/database", json!({ "to": "postgres", "url": url, "schema": schema })).await;
+        assert_eq!(v.status, 200, "{}", v.text());
+        for _ in 0..400 {
+            let v = self.api(&self.owner, "GET", "/admin/api/database", Value::Null).await.json();
+            if v["engine"] == "postgres" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the events didn't move to Postgres");
     }
     pub async fn boot(&mut self) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_beamhop"));

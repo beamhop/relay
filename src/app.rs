@@ -88,6 +88,7 @@ pub struct App {
     pub blossom: crate::blossom::Blossom,
     pub admin: crate::admin::Admin,
     pub geo: crate::geo::Geo,
+    pub database: crate::database::Database,
     /// recently relayed ephemeral events, so replays aren't delivered twice
     ephemeral: Mutex<HashMap<Key32, u64>>,
     pub neg_items: AtomicUsize,
@@ -123,6 +124,7 @@ impl App {
                 k
             }
         };
+        crate::database::open(&store, &writer)?;
         let base = cfg;
         let cfg = crate::server::Overrides::load(&store).apply(&base).unwrap_or_else(|e| {
             crate::log::error("server", &format!("settings from the panel ignored: {e}"));
@@ -144,9 +146,13 @@ impl App {
             admin: crate::admin::Admin::new(&store, &writer)?,
             plugins: Plugins::new(&cfg, &store)?,
             geo: crate::geo::Geo::open(&cfg),
+            database: Default::default(),
             hub: Hub::default(), rate: Default::default(), metrics: Metrics::new(), key, pubkey, notices: tokio::sync::broadcast::channel(256).0,
             ephemeral: Default::default(), neg_items: 0.into(), stopping: false.into(), restart: Default::default(), cfg: ArcSwap::from_pointee(cfg), base, store, writer, pool, rt,
         };
+        if app.store.remote().is_some() {
+            app.pool.grow(crate::database::QUERIES);
+        }
         Ok((Arc::new(app), handle))
     }
 
@@ -592,6 +598,7 @@ impl App {
             let count = ids.len();
             if count > 0 {
                 let r = self.writer.run(move |w| {
+                    w.warm(&ids, &[])?;
                     for id in &ids {
                         w.delete_id(id, tombstone)?;
                     }

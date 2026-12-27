@@ -65,6 +65,7 @@ pub async fn dispatch(app: &Arc<App>, me: &Me, r: &Req, p: &[&str], v: &Value) -
         "push" => push::handle(app, me, m, p, v).await,
         "plugins" => plugins(app, me, m, p, v).await,
         "storage" => server::storage(app, me, m, p, v).await,
+        "database" => server::database(app, me, m, p, v).await,
         "server" => server::handle(app, me, m, p, v).await,
         "metrics" => metrics(app, me, r, m, p).await,
         "agents" => agents::handle(app, me, r, m, p, v).await,
@@ -172,7 +173,7 @@ fn list_users(app: &App, r: &Req) -> R {
     let none = Arc::new(User::default());
     let mut rows = Vec::new();
     let t = app.store.read()?;
-    for e in app.store.seen.iter(&t)? {
+    for e in app.store.seen.iter(&t.t)? {
         let (k, b) = e?;
         let Ok(pk) = Key32::try_from(k) else { continue };
         let u = known.remove(&pk).unwrap_or_else(|| none.clone());
@@ -997,7 +998,7 @@ async fn misc(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value) 
             me.need("dashboard.view")?;
             let (rss, anon) = crate::metrics::memory();
             Ok(json!({
-                "name": app.settings().info.name, "version": VERSION, "uptimeSec": app.metrics.started.elapsed().as_secs(), "dbEngine": "lmdb",
+                "name": app.settings().info.name, "version": VERSION, "uptimeSec": app.metrics.started.elapsed().as_secs(), "dbEngine": if app.store.remote().is_some() { "postgres" } else { "lmdb" },
                 "dbBytes": app.store.size_bytes(), "events": app.store.len(), "nips": crate::http::nips(app), "relayPubkey": hex(&app.pubkey),
                 "publicUrl": app.cfg().url(), "wsUrl": app.cfg().ws_url(), "blossomEnabled": app.cfg().blossom.enabled, "geoipEnabled": app.geo.enabled(), "pushEnabled": true,
                 "searchEnabled": app.settings().search.enabled, "memoryRss": rss, "memoryPrivate": anon, "cpus": std::thread::available_parallelism().map_or(1, |n| n.get()),

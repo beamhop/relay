@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Database from "../components/Database.svelte";
   import Failed from "../components/Failed.svelte";
   import Loading from "../components/Loading.svelte";
   import ServerForm from "../components/ServerForm.svelte";
@@ -30,6 +31,7 @@
 
 <div class="page loose">
   <h1>Storage</h1>
+  <Database />
   {#if storage.error && !storage.data}<Failed error={storage.error} retry={storage.reload} />
   {:else if !storage.data}<Loading />
   {:else}

@@ -14,6 +14,8 @@ enum Job {
     /// `done` runs after the commit, on the delivery thread
     Save(Event, Box<dyn FnOnce(Result<Saved, String>, Event) + Send>),
     Run(Work, Done),
+    /// between two transactions, with everything before it written
+    Alone(Box<dyn FnOnce(&Store) + Send>),
     Stop,
 }
 
@@ -77,6 +79,13 @@ impl Writer {
         );
         rx.recv().ok().flatten().ok_or_else(|| "database write failed".to_string())
     }
+    /// Runs `f` while nothing is being written; writes wait for it.
+    pub async fn alone<T: Send + 'static>(&self, f: impl FnOnce(&Store) -> T + Send + 'static) -> Result<T, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(Job::Alone(Box::new(move |s| drop(tx.send(f(s))))));
+        rx.await.map_err(|_| "database write failed".to_string())
+    }
     pub fn stop(&self) {
         let _ = self.tx.send(Job::Stop);
     }
@@ -123,55 +132,28 @@ fn run(store: &Store, rx: Receiver<Job>, queued: &AtomicUsize, search: &AtomicBo
         }
         let n = jobs.len();
         queued.fetch_sub(jobs.iter().filter(|j| !matches!(j, Job::Stop)).count(), Ordering::Relaxed);
-        let mut done: Finished = Vec::with_capacity(n);
-        let ok = Arc::new(AtomicBool::new(false));
-        let mut failed: Option<String> = None;
-        let mut w = match WTx::begin(store) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                failed = Some(e.to_string());
-                None
-            }
-        };
-        for j in jobs {
-            match j {
-                Job::Save(e, cb) => {
-                    let r = match (&mut w, &failed) {
-                        (Some(w), None) => w.save(&e).map_err(|e| {
-                            failed = Some(e.to_string());
-                            String::new()
-                        }),
-                        _ => Err(String::new()),
-                    };
-                    let ok = ok.clone();
-                    done.push(Box::new(move || {
-                        let r = if ok.load(Ordering::Acquire) { r } else { Err("error: could not store the event, try again".into()) };
-                        cb(r, e)
-                    }));
+        let mut jobs = std::collections::VecDeque::from(jobs);
+        while let Some(j) = jobs.pop_front() {
+            let mut batch = vec![match j {
+                Job::Stop => {
+                    stopping = true;
+                    continue;
                 }
-                Job::Run(work, cb) => {
-                    if let (Some(w), None) = (&mut w, &failed) {
-                        if let Err(e) = work(w) {
-                            failed = Some(e.to_string());
-                        }
-                    }
-                    let ok = ok.clone();
-                    done.push(Box::new(move || cb(ok.load(Ordering::Acquire))));
+                Job::Alone(f) => {
+                    f(store);
+                    continue;
                 }
-                Job::Stop => stopping = true,
+                j => j,
+            }];
+            // A remote database can fail at any time. What doesn't concern events must not fail with it, so only
+            // plain events share a transaction there.
+            let remote = store.remote().is_some();
+            let save = matches!(batch[0], Job::Save(..));
+            while let Some(j) = jobs.pop_front_if(|j| if remote { save && matches!(j, Job::Save(..)) } else { matches!(j, Job::Save(..) | Job::Run(..)) }) {
+                batch.push(j);
             }
+            let _ = out.send(write(store, batch, remote && save));
         }
-        if failed.is_none() {
-            match w.take().map(|w| w.commit()) {
-                Some(Ok(())) => ok.store(true, Ordering::Release),
-                Some(Err(e)) => failed = Some(e.to_string()),
-                None => {}
-            }
-        }
-        if let Some(e) = failed {
-            crate::log::error("storage", &format!("write failed: {e}"));
-        }
-        let _ = out.send(done);
         index_done = false;
         since_index += n;
         if since_index >= 20_000 && search.load(Ordering::Relaxed) {
@@ -184,8 +166,72 @@ fn run(store: &Store, rx: Receiver<Job>, queued: &AtomicUsize, search: &AtomicBo
     let _ = store.env.force_sync();
 }
 
+/// One transaction. Returns what to do once it's over.
+fn write(store: &Store, jobs: Vec<Job>, warm: bool) -> Finished {
+    let mut done: Finished = Vec::with_capacity(jobs.len());
+    let ok = Arc::new(AtomicBool::new(false));
+    let mut failed: Option<String> = None;
+    let mut w = match WTx::begin(store) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            failed = Some(e.to_string());
+            None
+        }
+    };
+    if let (Some(w), true) = (&mut w, warm) {
+        let evs: Vec<&Event> = jobs.iter().filter_map(|j| if let Job::Save(e, _) = j { Some(e) } else { None }).collect();
+        if let Err(e) = w.warm_saves(&evs) {
+            failed = Some(e.to_string());
+        }
+    }
+    for j in jobs {
+        match j {
+            Job::Save(e, cb) => {
+                let r = match (&mut w, &failed) {
+                    (Some(w), None) => w.save(&e).map_err(|e| {
+                        failed = Some(e.to_string());
+                        String::new()
+                    }),
+                    _ => Err(String::new()),
+                };
+                let ok = ok.clone();
+                done.push(Box::new(move || {
+                    let r = if ok.load(Ordering::Acquire) { r } else { Err("error: could not store the event, try again".into()) };
+                    cb(r, e)
+                }));
+            }
+            Job::Run(work, cb) => {
+                if let (Some(w), None) = (&mut w, &failed) {
+                    if let Err(e) = work(w) {
+                        failed = Some(e.to_string());
+                    }
+                }
+                let ok = ok.clone();
+                done.push(Box::new(move || cb(ok.load(Ordering::Acquire))));
+            }
+            Job::Alone(_) | Job::Stop => unreachable!("handled by the caller"),
+        }
+    }
+    if failed.is_none() {
+        match w.take().map(|w| w.commit()) {
+            Some(Ok(())) => ok.store(true, Ordering::Release),
+            Some(Err(e)) => failed = Some(e.to_string()),
+            None => {}
+        }
+    }
+    if let Some(e) = failed {
+        // an outage is reported once, not for every event
+        if store.remote().and_then(|p| p.trouble()).is_none() {
+            crate::log::error("storage", &format!("write failed: {e}"));
+        }
+    }
+    done
+}
+
 /// Returns whether the search index has caught up.
 fn index(store: &Store, max: usize) -> bool {
+    // a remote database sends them all over again, so not too many at once
+    let max = if store.remote().is_some() { max.min(1000) } else { max };
     let r = WTx::begin(store).and_then(|mut w| {
         let n = crate::search::index_some(&mut w, max)?;
         if n > 0 {
@@ -196,7 +242,9 @@ fn index(store: &Store, max: usize) -> bool {
     match r {
         Ok(n) => n < max,
         Err(e) => {
-            crate::log::error("search", &format!("indexing failed: {e}"));
+            if store.remote().and_then(|p| p.trouble()).is_none() {
+                crate::log::error("search", &format!("indexing failed: {e}"));
+            }
             true
         }
     }

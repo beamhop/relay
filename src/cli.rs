@@ -236,6 +236,10 @@ fn run() -> Result<(), String> {
                 out.flush().map_err(|e| e.to_string())?;
             }
             ["import"] => {
+                let _lock = match app.store.remote() {
+                    Some(_) => Some(crate::backup::lock(&app.base).map_err(|e| format!("{e}; stop it first, or publish the events to it"))?),
+                    None => None,
+                };
                 let t = Instant::now();
                 let r = import(&app, std::io::stdin().lines().map_while(Result::ok), opt("--skip-policies").is_some());
                 eprintln!("imported {}, already stored {}, refused {} in {:.1} s", r.0, r.1, r.2, t.elapsed().as_secs_f64());
@@ -272,6 +276,9 @@ fn run() -> Result<(), String> {
     });
     app.writer.stop();
     let _ = writer.join();
+    if let Some(pg) = app.store.remote() {
+        pg.release();
+    }
     r
 }
 
@@ -348,6 +355,7 @@ async fn start(cfg: Config) -> Result<(), String> {
     crate::backup::remember(&app);
     crate::jobs::start(&app);
     crate::schedule::start(&app);
+    crate::database::start(&app);
     crate::admin::start(&app);
     crate::blossom::start(&app);
     crate::plugins::start(&app);
@@ -380,6 +388,7 @@ async fn start(cfg: Config) -> Result<(), String> {
     app.pool.stop();
     app.writer.stop();
     let _ = tokio::task::spawn_blocking(move || writer.join()).await;
+    crate::database::close(&app);
     crate::log::info("server", "stopped");
     if restart {
         let e = again();

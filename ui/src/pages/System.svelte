@@ -38,7 +38,7 @@
         <h2>Resources</h2>
         <dl class="facts">
           <dt>Stored events</dt><dd class="num">{num(s.events)}</dd>
-          <dt>Database</dt><dd class="num">{bytes(s.dbBytes)} ({s.dbEngine.toUpperCase()})</dd>
+          <dt>Database</dt><dd class="num">{bytes(s.dbBytes)} ({s.dbEngine === "postgres" ? "Postgres" : "built-in"})</dd>
           <dt>Memory in use</dt><dd class="num">{bytes(s.memoryPrivate)}</dd>
           <dt>With cached data</dt><dd class="num">{bytes(s.memoryRss)}<p class="hint">The system takes the cached part back when something else needs it.</p></dd>
           <dt>CPU cores</dt><dd class="num">{num(s.cpus)}</dd>

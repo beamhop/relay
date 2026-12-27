@@ -39,6 +39,9 @@ impl From<String> for E {
 }
 impl From<heed::Error> for E {
     fn from(e: heed::Error) -> E {
+        if matches!(&e, heed::Error::Io(e) if e.kind() == std::io::ErrorKind::NotConnected) {
+            return E(503, "the Postgres database can't be reached at the moment".into(), Some("database_down"));
+        }
         crate::log::error("admin", &e.to_string());
         E(500, "database error".into(), None)
     }

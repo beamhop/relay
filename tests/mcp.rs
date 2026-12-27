@@ -199,7 +199,7 @@ async fn what_agents_may_do() {
     while b["running"] == true {
         b = call(&r, &look, "get_backup", json!({})).await.unwrap();
     }
-    assert!(b["url"].as_str().unwrap().starts_with(&r.http("/admin/api/server/backup/")), "{b}");
+    assert!(b["url"].as_str().is_some_and(|u| u.starts_with(&r.http("/admin/api/server/backup/"))), "{b}");
     // never more than the person
     let k = new_key(&r, &moderator, "write", true).await;
     let n = names(&tools(&r, &k).await);

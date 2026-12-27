@@ -47,7 +47,7 @@ relay.example.com {
 ## Configure it
 
 Everything except what's needed to start is changed live in the panel: limits, access, content rules and retention under
-Settings, where uploads are kept (a folder or an S3 bucket, with files moved over while the relay runs) under Storage,
+Settings, where events and uploads are kept (see below; both move while the relay runs) under Storage,
 and the public address, proxy, metrics, log, location database and backups under Server.
 
 The first values come from `beamhop.config.json`, then environment variables, then flags. What an owner changes in the
@@ -74,6 +74,21 @@ panel wins over them; `beamhop server reset`, with the relay stopped, undoes the
 | `BEAMHOP_WORKERS`, `BEAMHOP_QUERY_THREADS` | `workers`, `queryThreads` | one per core |
 | `BEAMHOP_DB_MAX_GIB` | `dbMaxGib` | `1024`: largest size the database may reach |
 | `BEAMHOP_LOG_LEVEL`, `BEAMHOP_LOG_FORMAT` | `logLevel`, `logFormat` | `info`, `text` (or `json`) |
+
+## Keep events in Postgres
+
+Events are in a built-in database (LMDB) in the data folder, which is the fastest and needs no care. An owner can move them
+to PostgreSQL, or a compatible database, on the Storage page: enter `postgres://user:password@host/database`, test it, and
+watch the copy. The relay keeps running and changes over when everything is there. Going back works the same way, and
+only copies what changed.
+
+- Settings, people, groups, sessions and the search index stay in the data folder, so keep that too.
+- The built-in database keeps the copy it had. Backups bring it up to date first, so they are complete, and restore into it.
+- While Postgres can't be reached, new events are refused, never lost silently, and the panel still works. If it's gone for
+  good, the panel can go on with the older copy.
+- Every query waits for the network: put the database close to the relay. One relay at a time uses a schema.
+- Add `?sslmode=require` to encrypt the connection, or `verify-full` to also insist on a valid certificate. Poolers such as
+  PgBouncer work, in transaction mode too. The user needs the right to create a schema, or an existing one to use.
 
 ## Let an agent manage it
 
