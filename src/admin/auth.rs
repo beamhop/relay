@@ -333,15 +333,22 @@ pub async fn public(app: &App, r: &Req, path: &str, body: &Value) -> Option<R<Re
             limit(app, "login", &ip, 20.0)?;
             let who = body["login"].as_str().unwrap_or("").trim();
             let pw = body["password"].as_str().filter(|p| p.len() <= 1024).unwrap_or("");
-            limit(app, "loginas", who.to_lowercase().as_bytes(), 10.0)?;
-            let pk = crate::util::parse_pubkey(who).or_else(|| app.users.by_nip05(who.split('@').next().unwrap_or("").to_lowercase().as_str()));
+            let name = who.split('@').next().unwrap_or("").to_lowercase();
+            let pk = crate::util::parse_pubkey(who).or_else(|| app.users.by_nip05(&name));
+            // counted per account, however it's written, and per address: guessing locks out the guesser, not the owner
+            let account = pk.map_or_else(|| name.into_bytes(), |p| p.to_vec());
+            limit(app, "loginas", &[&ip[..], &account].concat(), 10.0)?;
             let l = pk.map(|p| logins(app, &p)).unwrap_or_default();
             let ok = check_password(app, l.password.as_deref(), pw).await;
             let Some(pk) = pk.filter(|_| ok) else { return Err(E(401, "wrong login or password".into(), Some("invalid_credentials"))) };
             if let Some(secret) = &l.totp {
                 match body["totp"].as_str().filter(|c| !c.is_empty()) {
                     None => return Err(E(401, "enter the code from your authenticator app".into(), Some("totp_required"))),
-                    Some(c) => check_totp(app, &pk, secret, c)?,
+                    Some(c) => {
+                        // from all addresses together: whoever gets here knows the password, and a code is short
+                        limit(app, "totp", &pk, 5.0)?;
+                        check_totp(app, &pk, secret, c)?
+                    }
                 }
             }
             sign_in(app, r, pk, "password").await

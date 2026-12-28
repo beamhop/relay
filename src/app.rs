@@ -199,11 +199,23 @@ impl App {
         if (s.access.auth_for_read || s.access.mode == AccessMode::AuthRequired) && authed.is_empty() {
             return Some("auth-required: authentication is required to read from this relay");
         }
+        let (limit, own) = self.read_limit(c, authed)?;
+        let busy = "rate-limited: too many requests";
+        if !self.rate.take(self.rate.key("req", &[&c.id.to_le_bytes()]), limit, limit.min(120.0), 1.0) {
+            return Some(busy);
+        }
+        let ip = ip_bytes(c.key);
+        if !own && !self.rate.take(self.rate.key("reqip", &[&ip]), limit * 4.0, (limit * 4.0).min(480.0), 1.0) {
+            return Some(busy);
+        }
+        self.out_of_time(c)
+    }
+    /// Requests a minute, and whether that's this person's own limit; None: unlimited.
+    fn read_limit(&self, c: &Conn, authed: &[Key32]) -> Option<(f32, bool)> {
         if c.trusted {
             return None;
         }
-        let mut limit = s.limits.req_per_minute as f32;
-        let mut own = false;
+        let (mut limit, mut own) = (self.settings().limits.req_per_minute as f32, false);
         for pk in authed {
             if self.users.is_staff(pk) {
                 return None;
@@ -213,21 +225,17 @@ impl App {
                 own = true;
             }
         }
-        if limit == 0.0 {
-            return None;
-        }
-        let busy = "rate-limited: too many requests";
-        if !self.rate.take(self.rate.key("req", &[&c.id.to_le_bytes()]), limit, limit.min(120.0), 1.0) {
-            return Some(busy);
-        }
-        let ip = ip_bytes(c.key);
-        if !own && !self.rate.take(self.rate.key("reqip", &[&ip]), limit * 4.0, (limit * 4.0).min(480.0), 1.0) {
-            return Some(busy);
-        }
-        if !self.rate.take(self.rate.key("qms", &[&ip]), 15_000.0, 30_000.0, 1.0) {
-            return Some("rate-limited: your queries take too long, narrow them");
-        }
-        None
+        (limit != 0.0).then_some((limit, own))
+    }
+    /// The refusal once an address has used up its time on the query threads.
+    fn out_of_time(&self, c: &Conn) -> Option<&'static str> {
+        let k = self.rate.key("qms", &[&ip_bytes(c.key)]);
+        (!self.rate.take(k, 15_000.0, 30_000.0, 1.0)).then_some("rate-limited: your queries take too long, narrow them")
+    }
+    /// Like `read_denied`, for another round of a sync that was allowed. A large one takes hundreds, so only their time counts.
+    pub fn round_denied(&self, c: &Conn, authed: &[Key32]) -> Option<&'static str> {
+        self.read_limit(c, authed)?;
+        self.out_of_time(c)
     }
 
     // ---------------------------------------------------------- writing

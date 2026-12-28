@@ -23,6 +23,7 @@ async fn relay(settings: Value, blossom: Value) -> Relay {
 }
 async fn relay_with(env: &[(&str, &str)], settings: Value, blossom: Value) -> Relay {
     let mut r = Relay::with(env).await;
+    set(&mut r, json!({ "blossom": { "uploadAccess": "members" } }), json!({})).await;
     set(&mut r, settings, blossom).await;
     r
 }
@@ -247,6 +248,47 @@ async fn who_may_upload() {
     refused(&put(&r, &key(1), &d, "").await, 403, "pubkey is banned");
     refused(&put(&r, &key(2), &d, "").await, 403, "uploads are restricted to admins");
     assert_eq!(put(&r, &own, &png_bytes(), "").await.status, 201);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_cannot_fill_the_disk() {
+    // as installed, a new key gets nothing
+    let r = Relay::start().await;
+    refused(&put(&r, &key(1), &png_bytes(), "").await, 403, "uploads are restricted to admins");
+    assert_eq!(put(&r, &r.owner, &png_bytes(), "").await.status, 201);
+    drop(r);
+
+    const FULL: &str = "this server has no space left for uploads";
+    let mut r = relay(json!({ "blossom": { "uploadAccess": "anyone", "maxTotalBytes": 500_000 } }), json!({})).await;
+    let blob = |n: usize| {
+        let mut b = png_bytes();
+        b.resize(n, 7);
+        b
+    };
+    // everyone together, whatever each has left
+    let first = blob(300_000);
+    assert_eq!(put(&r, &key(1), &first, "").await.status, 201);
+    let second = blob(250_000);
+    refused(&put(&r, &key(2), &second, "").await, 507, FULL);
+    refused(&chunked(&r, &auth(&key(2), "upload", &[&sha(&second)]), &second).await, 507, FULL);
+    let pre = [("X-SHA-256", &*sha(&second)), ("X-Content-Length", "250000"), ("Authorization", &auth(&key(2), "upload", &[&sha(&second)]))];
+    refused(&r.request("HEAD", "/upload", &pre, b"").await, 507, FULL);
+    // what's here already takes no more room
+    assert_eq!(put(&r, &key(2), &first, "").await.status, 200);
+    // racing uploads by different people can't get past it together
+    let racers = [blob(150_000), blob(150_000)];
+    let (x, y) = (key(3), key(4));
+    let (a, b) = tokio::join!(put(&r, &x, &racers[0], ""), put(&r, &y, &racers[1], ""));
+    let mut s = [a.status, b.status];
+    s.sort();
+    assert_eq!(s, [201, 507]);
+    assert_eq!(files(&r).len(), 2);
+    // a disk that's nearly full takes nothing, and keeps nothing of what it refused
+    set(&mut r, json!({ "blossom": { "maxTotalBytes": 0, "minFreeBytes": 1u64 << 50 } }), json!({})).await;
+    refused(&put(&r, &key(5), &second, "").await, 507, FULL);
+    refused(&r.request("HEAD", "/upload", &pre, b"").await, 507, FULL);
+    until("leftovers to go", || files(&r).len() == 2).await;
+    set(&mut r, json!({ "blossom": { "minFreeBytes": 0 } }), json!({})).await;
+    assert_eq!(put(&r, &key(5), &second, "").await.status, 201);
 }
 async fn set_stopped(r: &mut Relay, settings: Value) {
     assert!(r.cli(&["settings", &settings.to_string()], "").0);
@@ -653,6 +695,7 @@ async fn in_process(settings: Value) -> (Arc<beamhop::app::App>, Relay) {
     let mut c = beamhop::config::Config { data_dir: r.dir.join("inner"), owners: vec![pk(&key(OWNER))], public_url: Some(r.http("")), ..Default::default() };
     c.blossom.uploads_per_minute_per_ip = 0;
     let (app, _) = beamhop::app::App::open(c, tokio::runtime::Handle::current()).unwrap();
+    app.update_settings(&json!({ "blossom": { "uploadAccess": "members" } })).await.unwrap();
     app.update_settings(&settings).await.unwrap();
     beamhop::blossom::start(&app);
     tokio::spawn(beamhop::http::run(app.clone(), l));

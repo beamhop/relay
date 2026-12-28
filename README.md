@@ -53,6 +53,10 @@ and the public address, proxy, metrics, log, location database and backups under
 The first values come from `beamhop.config.json`, then environment variables, then flags. What an owner changes in the
 panel wins over them; `beamhop server reset`, with the relay stopped, undoes the Server page if it locked you out.
 
+Only staff can upload files until you change that under Settings, Media. Keys are free to make, so when everyone may
+upload, the quota per person holds nobody back: all uploads together stay below 100 GiB, and 1 GiB of the disk stays free,
+unless you choose other limits.
+
 | Variable | In the file | Default |
 | --- | --- | --- |
 | `BEAMHOP_PORT`, `BEAMHOP_HOST` | `port`, `host` | `3334`, `0.0.0.0` |
@@ -94,7 +98,7 @@ only copies what changed.
 
 An owner turns agents on per admin, on the Admins page. Then add `https://relay.example.com/mcp` to Claude or another
 MCP client: it opens the panel, where you choose between read-only and full access, and whether it may do sensitive things such
-as changing roles or storage. For clients that can't open a sign-in page, create an API key on the Agents page:
+as changing roles or storage, or reading private groups and messages. For clients that can't open a sign-in page, create an API key on the Agents page:
 
 ```sh
 claude mcp add --transport http relay https://relay.example.com/mcp                     # signs in with OAuth

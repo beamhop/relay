@@ -228,6 +228,37 @@ async fn negentropy_sync() {
     assert_eq!(c.recv().await[0], "NEG-ERR");
 }
 
+/// A sync may take many rounds, but no more of the query threads' time than queries may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negentropy_is_limited() {
+    // inside this process, to use up an address's time without taking it
+    let mut r = Relay::start().await;
+    r.signal("-TERM");
+    let l = beamhop::http::listen("127.0.0.1", 0).unwrap();
+    r.port = l.local_addr().unwrap().port();
+    let c = beamhop::config::Config { data_dir: r.dir.join("inner"), public_url: Some(r.http("")), ..Default::default() };
+    let (app, _) = beamhop::app::App::open(c, tokio::runtime::Handle::current()).unwrap();
+    app.update_settings(&json!({ "limits": { "reqPerMinute": 5 } })).await.unwrap();
+    tokio::spawn(beamhop::http::run(app.clone(), l));
+    let mut c = r.connect().await;
+    c.accept(&note(&key(1), "x")).await;
+    // one range over everything, with a fingerprint that never matches
+    let m = format!("61000001{}", "00".repeat(16));
+    c.send(json!(["NEG-OPEN", "n", {}, m])).await;
+    assert_eq!(c.recv().await[0], "NEG-MSG");
+    for _ in 0..200 {
+        c.send(json!(["NEG-MSG", "n", m])).await;
+        assert_eq!(c.recv().await[0], "NEG-MSG");
+    }
+    let other = beamhop::hub::Conn::new(u64::MAX, "127.0.0.1".parse().unwrap(), "", false);
+    app.charge_query(&other, std::time::Duration::from_secs(60));
+    for (q, no) in [(json!(["NEG-MSG", "n", m]), "NEG-ERR"), (json!(["NEG-OPEN", "o", {}, m]), "NEG-ERR"), (json!(["REQ", "q", {}]), "CLOSED")] {
+        c.send(q).await;
+        let a = c.recv().await;
+        assert!(a[0] == no && a[2].as_str().unwrap().starts_with("rate-limited: your queries take too long"), "{a}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_across_kill() {
     let mut r = Relay::start().await;

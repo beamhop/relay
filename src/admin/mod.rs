@@ -56,8 +56,8 @@ fn forbidden(m: impl Into<String>, code: &'static str) -> E {
     E(403, m.into(), Some(code))
 }
 
-const PERMISSIONS: [&str; 25] = [
-    "dashboard.view", "connections.manage", "users.view", "users.edit", "users.ban", "users.delete", "invites.manage", "ip.manage", "content.view",
+const PERMISSIONS: [&str; 26] = [
+    "dashboard.view", "connections.manage", "users.view", "users.edit", "users.ban", "users.delete", "invites.manage", "ip.manage", "content.view", "content.private",
     "content.delete", "content.import", "content.export", "reports.view", "reports.resolve", "media.view", "media.moderate", "groups.view",
     "groups.manage", "settings.view", "settings.edit", "admins.manage", "plugins.view", "plugins.manage", "plugins.use", "audit.view",
 ];
@@ -65,7 +65,7 @@ pub fn permissions(r: Role) -> Vec<&'static str> {
     PERMISSIONS.into_iter().filter(|p| match r {
         Role::Owner => true,
         Role::Admin => *p != "admins.manage",
-        Role::Moderator => matches!(*p, "dashboard.view" | "users.view" | "users.edit" | "users.ban" | "invites.manage" | "content.view" | "content.delete"
+        Role::Moderator => matches!(*p, "dashboard.view" | "users.view" | "users.edit" | "users.ban" | "invites.manage" | "content.view" | "content.private" | "content.delete"
             | "reports.view" | "reports.resolve" | "media.view" | "media.moderate" | "groups.view" | "plugins.use"),
         Role::Viewer => matches!(*p, "dashboard.view" | "users.view" | "content.view" | "reports.view" | "media.view" | "groups.view" | "settings.view" | "plugins.view"),
     }).collect()
@@ -155,6 +155,17 @@ impl Me {
     pub fn hex(&self) -> String {
         hex(&self.pk)
     }
+    /// Which stored events this request may show.
+    pub fn eyes(&self) -> Eyes {
+        let all = self.can("content.private");
+        match &self.agent {
+            None if all => Eyes(None),
+            None => Eyes(Some(vec![self.pk])),
+            Some(a) if all && a.sensitive => Eyes(None),
+            // not even what the admin could read as a member: it would end up in a model's context
+            Some(_) => Eyes(Some(vec![])),
+        }
+    }
     /// Moderation goes down the ranks only.
     pub fn outranks(&self, app: &App, target: &Key32) -> R<()> {
         if *target == self.pk {
@@ -170,6 +181,14 @@ impl Me {
     /// Deleting content: your own, or that of people ranked below you.
     pub fn may_delete_from(&self, app: &App, author: &Key32) -> R<()> {
         if self.role == Role::Owner || *author == self.pk { Ok(()) } else { self.outranks(app, author) }
+    }
+}
+/// None sees everything; otherwise what a client signed in with these keys could read, so no private groups or messages
+/// of others.
+pub struct Eyes(Option<Vec<Key32>>);
+impl Eyes {
+    pub fn see(&self, app: &App, e: crate::event::EventRef) -> bool {
+        self.0.as_ref().is_none_or(|k| app.visible(e, k))
     }
 }
 pub fn role_name(r: Role) -> &'static str {

@@ -47,7 +47,7 @@ fn same(a: &Report, b: &Report) -> bool {
         _ => b.event.is_none() && b.blob.is_none() && a.target == b.target,
     }
 }
-fn view(app: &Arc<App>, ev: &Ev, r: &Report, st: Option<&Value>, related: usize) -> Value {
+fn view(app: &Arc<App>, eyes: &Eyes, ev: &Ev, r: &Report, st: Option<&Value>, related: usize) -> Value {
     let who = subject(app, r);
     let target = r.event.and_then(|e| app.store.get(&e).ok()?);
     let mut v = json!({
@@ -58,7 +58,7 @@ fn view(app: &Arc<App>, ev: &Ev, r: &Report, st: Option<&Value>, related: usize)
     if let Some(e) = r.event {
         v["targetEventId"] = hex(&e).into();
     }
-    if let Some(e) = target {
+    if let Some(e) = target.filter(|e| eyes.see(app, e.view())) {
         v["targetEvent"] = api::raw(e.view());
     }
     if let Some(b) = &r.blob {
@@ -78,12 +78,12 @@ fn view(app: &Arc<App>, ev: &Ev, r: &Report, st: Option<&Value>, related: usize)
 fn load(app: &Arc<App>, id: &Key32) -> Option<Ev> {
     app.store.get(id).ok()??.view().parse().filter(|e| e.kind == 1984)
 }
-pub fn one(app: &Arc<App>, id: &Key32) -> Option<Value> {
+pub fn one(app: &Arc<App>, eyes: &Eyes, id: &Key32) -> Option<Value> {
     let ev = load(app, id)?;
-    Some(view(app, &ev, &read(&ev), app.store.kv_get::<Value>("report", &hex(id)).as_ref(), 0))
+    Some(view(app, eyes, &ev, &read(&ev), app.store.kv_get::<Value>("report", &hex(id)).as_ref(), 0))
 }
 
-fn list(app: &Arc<App>, r: &Req) -> R {
+fn list(app: &Arc<App>, eyes: &Eyes, r: &Req) -> R {
     let limit = r.param_as::<usize>("limit").unwrap_or(50).clamp(1, 200);
     let offset = r.param_as::<usize>("offset").unwrap_or(0);
     let status = r.param("status").filter(|s| !s.is_empty());
@@ -101,7 +101,7 @@ fn list(app: &Arc<App>, r: &Req) -> R {
     }).collect();
     let items: Vec<_> = hits.iter().skip(offset).take(limit).map(|(e, r)| {
         let related = rows.iter().filter(|(_, o)| st(o).is_none() && same(r, o)).count();
-        view(app, e, r, st(r), related)
+        view(app, eyes, e, r, st(r), related)
     }).collect();
     Ok(json!({ "items": items, "total": hits.len() }))
 }
@@ -175,8 +175,8 @@ pub async fn handle(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &V
     let action = v["action"].as_str().unwrap_or("");
     let note = v["note"].as_str().filter(|n| !n.is_empty() && n.len() <= 8000);
     match (m, p) {
-        ("GET", ["reports"]) => tokio::task::block_in_place(|| list(app, r)),
-        ("GET", ["reports", id]) => unhex(id).and_then(|i| one(app, &i)).ok_or_else(|| missing("no such report")),
+        ("GET", ["reports"]) => tokio::task::block_in_place(|| list(app, &me.eyes(), r)),
+        ("GET", ["reports", id]) => unhex(id).and_then(|i| one(app, &me.eyes(), &i)).ok_or_else(|| missing("no such report")),
         ("POST", ["reports", "bulk-resolve"]) => {
             let ids = v["ids"].as_array().filter(|a| !a.is_empty() && a.len() <= 500).ok_or_else(|| bad("ids must list 1 to 500 reports"))?;
             let (mut ok, mut failed, mut done) = (0, vec![], Done::default());
@@ -192,7 +192,7 @@ pub async fn handle(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &V
         ("POST", ["reports", id, "resolve"]) => {
             resolve(app, me, id, action, note, &mut Done::default()).await?;
             log(app, me, "report.resolve", Some(id), json!({ "action": action, "note": note }));
-            unhex(id).and_then(|i| one(app, &i)).ok_or_else(|| missing("no such report"))
+            unhex(id).and_then(|i| one(app, &me.eyes(), &i)).ok_or_else(|| missing("no such report"))
         }
         _ => Err(api::no_route()),
     }

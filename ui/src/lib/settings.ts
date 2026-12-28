@@ -129,8 +129,10 @@ export const SECTIONS: Section[] = [
       fields: [
         { key: "maxUploadBytes", label: "Largest file", type: "bytes" },
         { key: "defaultQuotaBytes", label: "Storage per person", type: "bytes", hint: "0 means no limit. You can set someone’s own quota on their user page." },
+        { key: "maxTotalBytes", label: "Storage for all uploads", type: "bytes", hint: "0 means no limit." },
+        { key: "minFreeBytes", label: "Keep free on the disk", type: "bytes", hint: "Uploads are refused when less than this would be left." },
         { key: "allowedMimeTypes", label: "File types", type: "list", placeholder: "image/*", pattern: /^[\w.+-]+\/[\w.+*-]+$/, hint: "Use image/* for every kind of image." },
-        { key: "uploadAccess", label: "Who can upload", type: "radio", options: who("upload") },
+        { key: "uploadAccess", label: "Who can upload", type: "radio", options: who("upload"), hint: "Keys are free to make, so opening this to everyone means strangers can use all of the storage above." },
         { key: "requireApproval", label: "Review uploads first", type: "switch", hint: "New files stay hidden until a moderator approves them." },
         { key: "stripExif", label: "Remove photo metadata", type: "switch", hint: "Deletes location and camera details from images." },
         { key: "thumbnails", label: "Make thumbnails", type: "switch" },

@@ -22,11 +22,11 @@ const hex = (s) => createHash("sha256").update(String(s)).digest("hex");
 const now = () => Math.floor(Date.now() / 1000);
 const START = now();
 
-const PERMISSIONS = "dashboard.view connections.manage users.view users.edit users.ban users.delete invites.manage ip.manage content.view content.delete content.import content.export reports.view reports.resolve media.view media.moderate groups.view groups.manage settings.view settings.edit admins.manage plugins.view plugins.manage plugins.use audit.view".split(" ");
+const PERMISSIONS = "dashboard.view connections.manage users.view users.edit users.ban users.delete invites.manage ip.manage content.view content.private content.delete content.import content.export reports.view reports.resolve media.view media.moderate groups.view groups.manage settings.view settings.edit admins.manage plugins.view plugins.manage plugins.use audit.view".split(" ");
 const ROLES = {
   owner: PERMISSIONS,
   admin: PERMISSIONS.filter((p) => p !== "admins.manage"),
-  moderator: "dashboard.view users.view users.edit users.ban invites.manage content.view content.delete reports.view reports.resolve media.view media.moderate groups.view settings.view plugins.view plugins.use".split(" "),
+  moderator: "dashboard.view users.view users.edit users.ban invites.manage content.view content.private content.delete reports.view reports.resolve media.view media.moderate groups.view settings.view plugins.view plugins.use".split(" "),
   viewer: "dashboard.view users.view content.view reports.view media.view groups.view settings.view plugins.view".split(" "),
 };
 const NAMES = "Marta Lindqvist,okonkwo,Tomás Reyes,birdwatcher,Priya N.,hodl_harbor,Yuki Tanabe,Elias Brandt,saltmarsh,Noor,fernweh,Dmitri V.,relaynerd,Ana Couto,quietkeys,Jonas Aalto,mira,The Tinkerer’s Almanac of Small Machines,zeynep,Oluwaseun A.,梅子,cryptid,Lars from the workshop,Ines".split(",");
@@ -157,7 +157,7 @@ const settings = {
   moderation: { kindAllowlist: [], kindBlocklist: [30078], wordFilters: [{ id: "a1", pattern: "double your sats", isRegex: false, kinds: [], action: "reject", enabled: true }, { id: "a2", pattern: "(limited|exclusive) offer", isRegex: true, kinds: [1, 1111], action: "report", enabled: true }, { id: "a3", pattern: "t.me/", isRegex: false, kinds: [], action: "shadow", enabled: false }], autoBanReportThreshold: 5 },
   retention: { rules: [{ id: "r1", enabled: true, kinds: [7, 6], maxAgeDays: 90, maxPerPubkey: null, exemptPubkeys: [ME] }, { id: "r2", enabled: false, kinds: null, maxAgeDays: 730, maxPerPubkey: 5000, exemptPubkeys: [] }], intervalMinutes: 60, auditLogDays: 365 },
   nip05: { enabled: true, domain: "relay.example.com", relays: ["wss://relay.example.com"] }, groups: { enabled: true, creation: "members" }, search: { enabled: true },
-  blossom: { maxUploadBytes: 100 * 1024 ** 2, defaultQuotaBytes: 1024 ** 3, allowedMimeTypes: ["image/*", "video/*", "audio/*", "application/pdf"], uploadAccess: "members", stripExif: false, thumbnails: true, requireApproval: true },
+  blossom: { maxUploadBytes: 100 * 1024 ** 2, defaultQuotaBytes: 1024 ** 3, allowedMimeTypes: ["image/*", "video/*", "audio/*", "application/pdf"], uploadAccess: "members", stripExif: false, thumbnails: true, requireApproval: true, maxTotalBytes: 100 * 1024 ** 3, minFreeBytes: 1024 ** 3 },
 };
 let auditId = 900;
 const audit = [];

@@ -23,7 +23,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, StatusCode, Uri};
 use meta::{Blob, Release, Stats, Status};
 use parking_lot::Mutex;
-use crate::server::{Storage, StorageState};
+use crate::server::{Storage, StorageState, free_space};
 use arc_swap::ArcSwap;
 use place::{Place, Places};
 use serde_json::{Value, json};
@@ -284,10 +284,12 @@ impl Blossom {
         if app.rate.take(app.rate.key("blobpk", &[pk]), n, n, 1.0) { Ok(()) } else { Err(E::new(429, "too many uploads, slow down")) }
     }
     /// `what` arrives from the client: a slow or stalled sender is cut off, and nothing past `max` is kept.
-    async fn receive(&self, body: &mut Incoming, max: u64, too_big: impl Fn() -> E, stall: Duration) -> R<Got> {
+    /// Neither is anything that would leave less than `floor` bytes on the disk.
+    async fn receive(&self, body: &mut Incoming, max: u64, too_big: impl Fn() -> E, stall: Duration, floor: u64) -> R<Got> {
         const MIN_RATE: u64 = 4096;
-        let root = self.tmp();
-        let mut sink = blocking(move || Sink::new(&root)).await??;
+        let root = Arc::new(self.tmp());
+        let dir = root.clone();
+        let mut sink = blocking(move || Sink::new(&dir)).await??;
         let mut buf = Chunk::new();
         let (mut total, started) = (0u64, Instant::now());
         loop {
@@ -308,10 +310,15 @@ impl Blossom {
             }
             // written before the buffer would have to grow past a chunk
             if !buf.0.is_empty() && (frame.is_none() || buf.0.len() + d.len() > CHUNK) {
+                let dir = root.clone();
                 (sink, buf) = blocking(move || {
+                    // looked at again for every piece, as other uploads take their share meanwhile
+                    if !fits_disk(&dir, buf.0.len() as u64, floor) {
+                        return Err(no_space());
+                    }
                     let r = sink.write(&buf.0);
                     buf.0.clear();
-                    r.map(|_| (sink, buf))
+                    r.map(|_| (sink, buf)).map_err(E::from)
                 }).await??;
             }
             if frame.is_none() {
@@ -724,6 +731,19 @@ fn quota(app: &App, pk: &Key32) -> u64 {
 fn over_quota(used: u64, quota: u64) -> E {
     E::new(413, format!("storage quota exceeded ({used}/{quota} bytes used)"))
 }
+fn no_space() -> E {
+    E::new(507, "this server has no space left for uploads")
+}
+fn fits_disk(dir: &std::path::Path, size: u64, floor: u64) -> bool {
+    floor == 0 || free_space(dir).is_none_or(|n| n >= floor.saturating_add(size))
+}
+/// Bytes that all uploads together may still take.
+fn total_left(app: &App) -> u64 {
+    match app.settings().blossom.max_total_bytes {
+        0 => u64::MAX,
+        max => max.saturating_sub(app.blossom.totals().1),
+    }
+}
 fn too_large(max: u64) -> E {
     E::new(413, format!("blob too large (max {max} bytes)"))
 }
@@ -768,18 +788,22 @@ fn preflight(app: &App, r: &Req) -> R<Resp> {
     if !meta::owns(&*app.store, &sha, &pk) && used.saturating_add(size) > quota {
         return Err(over_quota(used, quota));
     }
+    if meta::blob(&*app.store, &sha).is_none() && (size > total_left(app) || !fits_disk(&app.blossom.tmp(), size, s.blossom.min_free_bytes)) {
+        return Err(no_space());
+    }
     Ok(empty(200))
 }
 
 /// How much of a body to take: (limit, the refusal beyond it). Quota doesn't matter when whatever arrives is already
-/// the pubkey's.
+/// the pubkey's, nor the total when it's already here.
 fn room(app: &App, a: &auth::Auth) -> (u64, impl Fn() -> E + Send + Sync + use<>) {
     let max = app.settings().blossom.max_upload_bytes;
     let pk = hex(&a.pubkey);
     let quota = if a.hashes.iter().all(|h| meta::owns(&*app.store, h, &pk)) { u64::MAX } else { quota(app, &a.pubkey) };
     let used = meta::usage(&*app.store, &pk).1;
     let left = quota.saturating_sub(used);
-    (max.min(left), move || if left < max { over_quota(used, quota) } else { too_large(max) })
+    let total = if a.hashes.iter().all(|h| meta::blob(&*app.store, h).is_some()) { u64::MAX } else { total_left(app) };
+    (max.min(left).min(total), move || if total < max.min(left) { no_space() } else if left < max { over_quota(used, quota) } else { too_large(max) })
 }
 
 async fn upload(app: &Arc<App>, r: &mut Req) -> R<Resp> {
@@ -804,7 +828,7 @@ async fn upload(app: &Arc<App>, r: &mut Req) -> R<Resp> {
     let _slot = b.slot(app, r.ip)?;
     let declared = r.header("content-type").map(String::from);
     let body = r.body.as_mut().ok_or(E::new(400, "empty body"))?;
-    let got = match b.receive(body, room, too_big, Duration::from_millis(app.cfg().blossom.upload_stall_ms)).await {
+    let got = match b.receive(body, room, too_big, Duration::from_millis(app.cfg().blossom.upload_stall_ms), app.settings().blossom.min_free_bytes).await {
         Err(e) => {
             // nothing more to wait for from a stalled client
             r.body.take_if(|_| e.status == 408);
@@ -859,7 +883,7 @@ async fn mirror(app: &Arc<App>, r: &mut Req) -> R<Resp> {
         if len.is_some_and(|n| n > room) {
             return Err(too_big());
         }
-        let got = b.receive(&mut res.into_body(), room, too_big, stall).await.map_err(|e| match e.status {
+        let got = b.receive(&mut res.into_body(), room, too_big, stall, app.settings().blossom.min_free_bytes).await.map_err(|e| match e.status {
             // the origin's doing, not our client's
             408 => E::new(504, "mirror source too slow"),
             499 => E::new(502, "mirror download failed"),
@@ -992,7 +1016,7 @@ fn inspect(got: &Got, i: &Ingest, root: &std::path::Path, list: &[String], strip
 async fn ingest(app: Arc<App>, got: Got, i: Ingest) -> R<Resp> {
     let b = &app.blossom;
     let s = app.settings().blossom.clone();
-    let (pk, signed, quota) = (hex(&i.pk), i.signed, quota(&app, &i.pk));
+    let (pk, signed, quota, max_total) = (hex(&i.pk), i.signed, quota(&app, &i.pk), s.max_total_bytes);
     let allowed = |k: &crate::store::Store, sha: &str| {
         if meta::refused(k, sha) {
             return Err(E::new(403, BLOCKED));
@@ -1066,6 +1090,10 @@ async fn ingest(app: Arc<App>, got: Got, i: Ingest) -> R<Resp> {
         let used = meta::usage(w, &tx_pk).1;
         if owned.is_none() && used.saturating_add(size) > quota {
             let e = over_quota(used, quota);
+            return Ok(Err((e.status, e.why)));
+        }
+        if tx_new.is_some() && max_total > 0 && w.kv_get::<Stats>("bstat", "all")?.unwrap_or_default().bytes.saturating_add(size) > max_total {
+            let e = no_space();
             return Ok(Err((e.status, e.why)));
         }
         let stats = match &tx_new {

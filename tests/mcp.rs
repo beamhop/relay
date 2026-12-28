@@ -191,7 +191,12 @@ async fn what_agents_may_do() {
     let up = r.dir.join("other").display().to_string();
     let to = json!({ "storage": { "kind": "disk", "path": up } });
     assert!(call(&r, &some, "change_storage", to.clone()).await.unwrap_err().contains("sensitive"));
-    assert!(call(&r, &some, "update_server_settings", json!({ "values": { "metricsToken": "0123456789abcdef" } })).await.unwrap_err().contains("sensitive"));
+    for v in [json!({ "metricsToken": "0123456789abcdef" }), json!({ "publicUrl": "https://evil.example" }), json!({ "trustProxy": true }), json!({ "logLevel": "error" })] {
+        assert!(call(&r, &some, "update_server_settings", json!({ "values": v })).await.unwrap_err().contains("sensitive"), "{v}");
+    }
+    assert!(!names(&n_some).contains(&"update_server_settings".into()));
+    let s = call(&r, &all, "update_server_settings", json!({ "values": { "logLevel": "warn" } })).await.unwrap();
+    assert_eq!((&s["values"]["logLevel"], &s["values"]["trustProxy"], &s["values"]["publicUrl"]), (&json!("warn"), &json!(false), &json!(r.http(""))));
     assert!(call(&r, &some, "set_user_role", json!({ "pubkey": pk(&key(7)), "role": "owner" })).await.is_err());
     assert_eq!(call(&r, &all, "change_storage", to).await.unwrap()["main"]["path"], json!(up));
     call(&r, &all, "create_backup", json!({})).await.unwrap();
@@ -242,6 +247,25 @@ async fn what_agents_may_do() {
     r.boot().await;
     let p = r.request("POST", "/mcp", &[("X-API-Key", &all)], br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
     assert_eq!(p.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_content_needs_sensitive_access() {
+    let r = Relay::start().await;
+    assert_eq!(r.api(&r.owner, "POST", "/admin/api/groups", json!({ "id": "club", "name": "Club", "private": true })).await.status, 200);
+    let mut c = r.connect().await;
+    let secret = event(&r.owner, 9, beamhop::util::now(), &[&["h", "club"]], "members only");
+    c.accept(&secret).await;
+    c.accept(&note(&r.owner, "for everyone")).await;
+    allow(&r, &r.owner, true).await;
+    // also what the owner could read as a member
+    for (access, sensitive, want) in [("read", false, 0), ("write", false, 0), ("write", true, 1)] {
+        let k = new_key(&r, &r.owner, access, sensitive).await;
+        let n = |v: Value| v["items"].as_array().unwrap().len();
+        assert_eq!(n(call(&r, &k, "query_events", json!({ "filters": [{ "kinds": [9] }] })).await.unwrap()), want, "{access} {sensitive}");
+        assert_eq!(n(call(&r, &k, "query_events", json!({ "filters": [{ "kinds": [1] }] })).await.unwrap()), 1);
+        assert_eq!(call(&r, &k, "get_event", json!({ "id": secret["id"] })).await.is_ok(), sensitive);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

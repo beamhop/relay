@@ -169,7 +169,7 @@ async fn moving_to_another_server() {
     for i in 0..50 {
         c.accept(&note(&author, &format!("note {i}"))).await;
     }
-    old.settings(json!({ "info": { "name": "Moving relay" } })).await;
+    old.settings(json!({ "info": { "name": "Moving relay" }, "blossom": { "uploadAccess": "members" } })).await;
     old.api(&old.owner, "PUT", &format!("/admin/api/users/{}/role", pk(&admin)), json!({ "role": "admin" })).await;
     old.api(&old.owner, "POST", "/admin/api/groups", json!({ "id": "club", "name": "Club" })).await;
     old.request("PUT", "/admin/api/plugins/gate", &[("Authorization", &nip98(&old.owner, &old.http("/admin/api/plugins/gate"), "PUT", b""))], PLUGIN.as_bytes()).await;

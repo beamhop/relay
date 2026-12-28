@@ -365,7 +365,8 @@ async fn users(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value)
                     }
                     f.until = r.param_as("until").unwrap_or(u64::MAX);
                     let v = app.store.query_events(vec![f], page(r, 50, 500).0 as u32)?;
-                    Ok(json!({ "items": v.iter().map(|e| raw(e.view())).collect::<Vec<_>>() }))
+                    let eyes = me.eyes();
+                    Ok(json!({ "items": v.iter().filter(|e| eyes.see(app, e.view())).map(|e| raw(e.view())).collect::<Vec<_>>() }))
                 }
                 _ => Err(no_route()),
             }
@@ -485,14 +486,14 @@ async fn events(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value
             me.need("content.view")?;
             let limit = v["limit"].as_u64().unwrap_or(100).clamp(1, 500) as u32;
             let fs = filters(app, &v["filters"])?;
-            let a = app.clone();
+            let (a, eyes) = (app.clone(), me.eyes());
             app.pool.call(move || -> R {
                 let mut out = vec![];
                 let (search, plain): (Vec<_>, Vec<_>) = fs.into_iter().partition(|f| f.search.as_ref().is_some_and(|s| !s.is_empty()));
                 let t = a.store.read()?;
                 for f in search {
                     let n = f.limit.unwrap_or(limit).min(limit) as usize;
-                    crate::search::search(&a.store, &t, &f, n, Instant::now() + Duration::from_secs(2), |_| true, |e| {
+                    crate::search::search(&a.store, &t, &f, n, Instant::now() + Duration::from_secs(2), |e| eyes.see(&a, e), |e| {
                         out.push(event_view(&a, e));
                         Emit::Sent
                     })?;
@@ -500,6 +501,9 @@ async fn events(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value
                 let mut cur: Vec<_> = plain.into_iter().map(|f| Cursor::new(f, limit, limit)).collect();
                 let b = Budget { until: Instant::now() + Duration::from_secs(5), max_evid: u64::MAX };
                 a.store.slice(&t, &mut cur, &b, |_, e| {
+                    if !eyes.see(&a, e) {
+                        return Emit::Hidden;
+                    }
                     if out.len() < limit as usize {
                         out.push(event_view(&a, e));
                     }
@@ -584,7 +588,7 @@ async fn events(app: &Arc<App>, me: &Me, r: &Req, m: &str, p: &[&str], v: &Value
         }
         ("GET", ["events", id]) => {
             me.need("content.view")?;
-            let e = app.store.get(&event_id(id)?)?.ok_or_else(|| missing("no such event"))?;
+            let e = app.store.get(&event_id(id)?)?.filter(|e| me.eyes().see(app, e.view())).ok_or_else(|| missing("no such event"))?;
             Ok(event_view(app, e.view()))
         }
         ("DELETE", ["events", id]) => {

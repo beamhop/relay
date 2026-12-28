@@ -225,6 +225,155 @@ async fn events_ips_and_streams() {
     assert_eq!(l["items"][0]["userAgent"], "tester");
 }
 
+/// What the panel's live stream says until `end` appears in it.
+async fn listen(r: &Relay, k: &secp256k1::Keypair, end: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = "/admin/api/stream?events=1";
+    let auth = nip98(k, &r.http(path), "GET", b"");
+    let mut t = tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+    t.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\n\r\n").as_bytes()).await.unwrap();
+    let (mut all, mut b) = (String::new(), [0; 4096]);
+    while !all.contains(end) {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), t.read(&mut b)).await.expect(&all).unwrap();
+        assert!(n > 0, "{all}");
+        all += &String::from_utf8_lossy(&b[..n]);
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewers_see_no_private_content() {
+    let r = Relay::start().await;
+    let (ann, viewer, inside, moderator) = (key(1), key(2), key(3), key(4));
+    for (k, role) in [(&viewer, "viewer"), (&inside, "viewer"), (&moderator, "moderator")] {
+        assert_eq!(r.api(&r.owner, "PUT", &format!("/admin/api/users/{}/role", pk(k)), json!({ "role": role })).await.status, 200);
+    }
+    assert_eq!(r.api(&r.owner, "POST", "/admin/api/groups", json!({ "id": "club", "name": "Club", "private": true, "admin": pk(&ann) })).await.status, 200);
+    assert_eq!(r.api(&r.owner, "PUT", &format!("/admin/api/groups/club/members/{}", pk(&inside)), json!({ "roles": [] })).await.status, 200);
+    let mut c = r.connect().await;
+    let secret = event(&ann, 9, now(), &[&["h", "club"]], "members only pineapple");
+    let dm = event(&ann, 4, now(), &[&["p", &pk(&key(9))]], "ciphertext?iv=x");
+    let id = secret["id"].as_str().unwrap().to_string();
+    let report = event(&key(5), 1984, now(), &[&["e", &id, "spam"], &["p", &pk(&ann)]], "");
+    for e in [&secret, &dm, &note(&ann, "public pineapple"), &report] {
+        c.accept(e).await;
+    }
+    r.api(&r.owner, "POST", "/admin/api/server/run", json!({ "task": "search" })).await;
+    let query = async |k: &secp256k1::Keypair, f: Value| r.api(k, "POST", "/admin/api/events/query", json!({ "filters": [f] })).await.json()["items"].as_array().unwrap().len();
+    let rid = report["id"].as_str().unwrap();
+    // (who, group messages, direct messages)
+    for (k, group, dms) in [(&viewer, 0, 0), (&inside, 1, 0), (&moderator, 1, 1), (&r.owner, 1, 1)] {
+        assert_eq!((query(k, json!({ "kinds": [9] })).await, query(k, json!({ "kinds": [4] })).await, query(k, json!({ "kinds": [1] })).await), (group, dms, 1));
+        assert_eq!(r.api(k, "GET", &format!("/admin/api/events/{id}"), Value::Null).await.status, if group == 1 { 200 } else { 404 });
+        let l = r.api(k, "GET", &format!("/admin/api/users/{}/events?kinds=1,4,9", pk(&ann)), Value::Null).await.json();
+        assert_eq!(l["items"].as_array().unwrap().len(), 1 + group + dms);
+        for p in [r.api(k, "GET", &format!("/admin/api/reports/{rid}"), Value::Null).await.json(), r.api(k, "GET", "/admin/api/reports", Value::Null).await.json()["items"][0].clone()] {
+            assert_eq!((p["targetEventId"].as_str(), p["targetEvent"].is_object()), (Some(id.as_str()), group == 1), "{p}");
+        }
+        // the index is built in the background
+        let mut n = 0;
+        for _ in 0..100 {
+            n = query(k, json!({ "search": "pineapple" })).await;
+            if n == 1 + group {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(n, 1 + group);
+    }
+    // the live stream too
+    let say = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        c.accept(&event(&ann, 9, now(), &[&["h", "club"]], "whispered")).await;
+        c.accept(&note(&ann, "said aloud")).await;
+    };
+    let (a, b, _) = tokio::join!(listen(&r, &viewer, "said aloud"), listen(&r, &moderator, "said aloud"), say);
+    assert!(!a.contains("whispered") && b.contains("whispered"));
+}
+
+/// The panel stays reachable from a blocked address, and nothing else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_addresses() {
+    let r = Relay::start().await;
+    assert_eq!(r.api(&r.owner, "POST", "/admin/api/ip-rules", json!({ "cidr": "127.0.0.0/8", "action": "block" })).await.status, 201);
+    const RPC: (&str, &str) = ("Content-Type", "application/nostr+json+rpc");
+    let ws = [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), RPC];
+    for path in ["/", "/admin/", "/mcp"] {
+        for method in ["GET", "POST"] {
+            assert_ne!(r.request(method, path, &ws, b"").await.status, 101, "{method} {path}");
+        }
+    }
+    assert_eq!(r.request("GET", "/", &ws, b"").await.status, 403);
+    assert_eq!(r.request("POST", "/", &ws, b"").await.status, 403);
+    for (method, path) in [("GET", "/"), ("PUT", "/upload"), ("GET", "/.well-known/nostr.json"), ("POST", "/invite/redeem"), ("POST", "/upload")] {
+        assert_eq!(r.request(method, path, &[RPC], b"").await.status, 403, "{method} {path}");
+    }
+    // the ways to lift the rule still work
+    assert_eq!(r.get("/admin/api/auth/challenge").await.status, 200);
+    let b = json!({ "method": "unblockip", "params": ["127.0.0.0/8"] }).to_string();
+    let a = nip98(&r.owner, &r.http("/"), "POST", b.as_bytes());
+    assert_eq!(r.request("POST", "/", &[("Authorization", &a), RPC], b.as_bytes()).await.json()["result"], true);
+    r.connect_with(&[("content-type", RPC.1)]).await;
+}
+
+fn totp(secret: &str) -> String {
+    let mut bits = 0u64;
+    let (mut n, mut k) = (0, vec![]);
+    for c in secret.bytes() {
+        bits = bits << 5 | b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".iter().position(|b| *b == c).unwrap() as u64;
+        n += 5;
+        if n >= 8 {
+            n -= 8;
+            k.push((bits >> n) as u8);
+        }
+    }
+    let h = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &k), &(now() / 30).to_be_bytes());
+    let h = h.as_ref();
+    let o = (h[19] & 15) as usize;
+    format!("{:06}", (u32::from_be_bytes(h[o..o + 4].try_into().unwrap()) & 0x7fff_ffff) % 1_000_000)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guessing_passwords() {
+    let r = Relay::with(&[("BEAMHOP_TRUST_PROXY", "true")]).await;
+    let b = sign_in(&r, &r.owner).await.ok().unwrap();
+    assert_eq!(b.send("POST", "auth/password/set", json!({ "password": "correct horse battery" })).await.status, 200);
+    let me = pk(&r.owner);
+    assert_eq!(r.api(&r.owner, "PATCH", &format!("/admin/api/users/{me}"), json!({ "nip05Name": "boss" })).await.status, 200);
+    let login = async |ip: String, v: Value| {
+        let h = [("X-Requested-With", "beamhop"), ("Content-Type", "application/json"), ("X-Forwarded-For", ip.as_str())];
+        r.request("POST", "/admin/api/auth/password", &h, v.to_string().as_bytes()).await
+    };
+    // other ways to write the name are the same account
+    let mut wrong = vec![];
+    for i in 0..14 {
+        let who = match i % 4 { 0 => "boss".to_string(), 1 => format!("BOSS@x{i}"), 2 => me.clone(), _ => format!("boss@{i}") };
+        wrong.push(login("9.9.9.9".into(), json!({ "login": who, "password": "wrong password" })).await.status);
+    }
+    assert_eq!((wrong.iter().filter(|s| **s == 401).count(), wrong[13]), (10, 429), "{wrong:?}");
+    // names nobody has are no different
+    let mut nobody = vec![];
+    for i in 0..12 {
+        nobody.push(login("9.9.9.8".into(), json!({ "login": format!("nobody@{i}"), "password": "wrong password" })).await.status);
+    }
+    assert_eq!((nobody[9], nobody[11]), (401, 429));
+    // many addresses guessing don't lock the owner out
+    for i in 0..20 {
+        assert_eq!(login(format!("9.9.8.{i}"), json!({ "login": "boss", "password": "wrong password" })).await.status, 401);
+    }
+    assert_eq!(login("8.8.8.8".into(), json!({ "login": "boss", "password": "correct horse battery" })).await.status, 200);
+    // with the password known, codes can't be tried from many addresses either
+    let b = sign_in(&r, &r.owner).await.ok().unwrap();
+    let t = b.send("POST", "auth/totp/setup", json!({})).await.json();
+    let on = b.send("POST", "auth/totp/enable", json!({ "code": totp(t["secret"].as_str().unwrap()) })).await;
+    assert_eq!(on.status, 200, "{}", on.text());
+    let mut codes = vec![];
+    for i in 0..7 {
+        codes.push(login(format!("9.9.7.{i}"), json!({ "login": format!("boss@{i}"), "password": "correct horse battery", "totp": "x" })).await.status);
+    }
+    assert_eq!(codes, [401, 401, 401, 401, 401, 429, 429]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn management_rpc() {
     let r = Relay::start().await;

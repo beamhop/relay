@@ -17,7 +17,7 @@ impl Drop for Slot {
     }
 }
 
-pub fn open(app: &Arc<App>, me: Me, r: &Req) -> R<Resp> {
+pub fn open(app: &Arc<App>, mut me: Me, r: &Req) -> R<Resp> {
     me.need("dashboard.view")?;
     let events = r.param("events").as_deref() == Some("1");
     if events {
@@ -40,6 +40,7 @@ pub fn open(app: &Arc<App>, me: Me, r: &Req) -> R<Resp> {
         let _slot = slot;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut budget = 50;
+        let mut eyes = me.eyes();
         let frame = |name: &str, v: &Value| Bytes::from(format!("event: {name}\ndata: {v}\n\n"));
         loop {
             tokio::select! {
@@ -51,11 +52,16 @@ pub fn open(app: &Arc<App>, me: Me, r: &Req) -> R<Resp> {
                         return;
                     }
                     budget = 100;
+                    // a role may have changed since
+                    if let Some(role) = app.users.role(&me.pk) {
+                        me.role = role;
+                        eyes = me.eyes();
+                    }
                     if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = tx.try_send(frame("snapshot", &api::snapshot(&app))) { return }
                 }
                 n = notices.recv() => {
                     let msg = match n {
-                        Ok(Notice::Event { ev: Some(e), reason, ip, .. }) if events && budget > 0 && (kinds.is_empty() || kinds.contains(&e.view().kind())) => {
+                        Ok(Notice::Event { ev: Some(e), reason, ip, .. }) if events && budget > 0 && (kinds.is_empty() || kinds.contains(&e.view().kind())) && eyes.see(&app, e.view()) => {
                             budget -= 1;
                             let mut v = json!({ "event": api::raw(e.view()), "status": if reason.is_some() { "rejected" } else { "accepted" }, "reason": reason });
                             if let Some(ip) = ip {
@@ -65,7 +71,7 @@ pub fn open(app: &Arc<App>, me: Me, r: &Req) -> R<Resp> {
                             frame("event", &v)
                         }
                         Ok(Notice::Alert { level, title, message }) => frame("alert", &json!({ "level": level, "title": title, "message": message })),
-                        Ok(Notice::Report(id)) if me.can("reports.view") => match reports::one(&app, &id) {
+                        Ok(Notice::Report(id)) if me.can("reports.view") => match reports::one(&app, &eyes, &id) {
                             Some(v) => frame("report", &v),
                             None => continue,
                         },

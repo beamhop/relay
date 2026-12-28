@@ -701,16 +701,21 @@ impl Client {
     }
     fn neg_msg(&mut self, id: &str, m: &str) {
         let Some(m) = crate::util::unhex_vec(m) else { return self.neg_error(id, "invalid: negentropy message must be hex") };
+        if let Some(e) = self.app.round_denied(&self.conn, &self.conn.authed()) {
+            return self.neg_error(id, e);
+        }
         let Some(slot) = self.negs.iter_mut().find(|n| *n.id == *id) else { return self.neg_error(id, "closed: no such negentropy session") };
         let Some(mut s) = slot.session.take() else { return self.neg_error(id, "invalid: wait for the previous reply first") };
         let serial = slot.serial;
-        let (conn, id) = (self.conn.clone(), Box::<str>::from(id));
+        let (app, conn, id) = (self.app.clone(), self.conn.clone(), Box::<str>::from(id));
         self.app.pool.run(move || {
-            s.used = Instant::now();
+            let t = Instant::now();
+            s.used = t;
             let (session, reply) = match s.neg.reconcile(&m) {
                 Ok(r) => (Some(s), msg(json!(["NEG-MSG", id, hex(&r)]))),
                 Err(e) => (None, msg(json!(["NEG-ERR", id, format!("invalid: {e}")]))),
             };
+            app.charge_query(&conn, t.elapsed());
             conn.push(Out::Neg(Box::new(NegReady { id, serial, session, reply })));
         });
     }

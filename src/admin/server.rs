@@ -291,9 +291,8 @@ pub async fn handle(app: &Arc<App>, me: &Me, m: &str, p: &[&str], v: &Value) -> 
         ("GET", ["server"]) => Ok(server::view(app)),
         ("PATCH", ["server"]) => {
             let mut o = v["values"].as_object().cloned().ok_or_else(|| bad("values must be an object"))?;
-            if o.contains_key("metricsToken") {
-                auth::fresh(app, me, v).await?;
-            }
+            // the address and the proxy decide who the relay takes people for
+            auth::fresh(app, me, v).await?;
             server::update(app, &o).await.map_err(bad)?;
             if let Some(t) = o.get_mut("metricsToken").filter(|t| !t.is_null()) {
                 *t = "(hidden)".into();

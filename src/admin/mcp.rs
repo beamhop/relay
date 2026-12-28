@@ -74,7 +74,7 @@ const TOOLS: &[Tool] = &[
     t("add_ip_rule", Write, "ip.manage", "POST", "ip-rules", &[("cidr!", "string", "an address or range such as 203.0.113.0/24"), ("action!", "block|allow", "allow also skips limits"), ("reason", "string", ""), ("confirmBroad", "boolean", "needed to allow a very large range")], "Blocks or trusts an address or range."),
     t("remove_ip_rule", Write, "ip.manage", "DELETE", "ip-rules/{cidr}", &[("cidr!", "string", "as list_ip_rules shows it")], "Removes a rule."),
 
-    t("query_events", Read, "content.view", "POST", "events/query", &[("filters!", "object[]", "Nostr filters: ids, authors, kinds, since, until, limit, search, and tags such as #t or #p; keys in hex"), LIMIT], "Finds stored events, newest first, with author profiles and report counts."),
+    t("query_events", Read, "content.view", "POST", "events/query", &[("filters!", "object[]", "Nostr filters: ids, authors, kinds, since, until, limit, search, and tags such as #t or #p; keys in hex"), LIMIT], "Finds stored events, newest first, with author profiles and report counts. Private groups and messages of others are left out unless this connection has sensitive access."),
     t("get_event", Read, "content.view", "GET", "events/{id}", &[("id!", "string", "hex")], "One event."),
     t("delete_events", Write, "content.delete", "POST", "events/delete", &[("ids", "string[]", "hex"), ("filters", "object[]", "deletes everything that matches; try them with query_events first"), WHY], "Deletes events for good. They may be published again; use ban_event to stop that."),
     t("publish_events", Write, "content.import", "POST", "events/add", &[("events!", "object[]", "complete, signed events, up to 500"), ("bypassPolicies", "boolean", "store them even if the relay's rules would refuse them")], "Stores signed events, for example from another relay."),
@@ -114,7 +114,7 @@ const TOOLS: &[Tool] = &[
     t("get_audit_log", Read, "audit.view", "GET", "audit", &[("actor", "string", "hex public key"), ("action", "string", "or how it starts, such as user."), ("target", "string", ""), ("before", "integer", "the id of the last entry you have, for older ones"), LIMIT], "What staff and their agents did."),
 
     t("get_server_settings", Read, "admins.manage", "GET", "server", &[], "Public address, proxy, metrics, log and upload limits, which were set in the panel, and what only the configuration decides."),
-    t("update_server_settings", Write, "admins.manage", "PATCH", "server", &[("values!", "object", "as get_server_settings shows them, only what changes; null brings the configured value back. metricsToken needs sensitive access")],
+    t("update_server_settings", Sensitive, "admins.manage", "PATCH", "server", &[("values!", "object", "as get_server_settings shows them, only what changes; null brings the configured value back.")],
         "Changes server settings, in use at once. A wrong publicUrl or proxy setting can lock everyone out of the panel and this connection."),
     t("get_server_log", Read, "admins.manage", "GET", "server/log", &[], "The latest log lines, newest first."),
     t("run_maintenance", Write, "admins.manage", "POST", "server/run", &[("task!", "retention|search", "apply the retention rules now, which deletes events, or rebuild the search index")], "Runs upkeep now."),

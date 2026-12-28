@@ -7,7 +7,7 @@ export interface Profile { name?: string; display_name?: string; picture?: strin
 
 export const PERMISSIONS = [
   "dashboard.view", "connections.manage", "users.view", "users.edit", "users.ban", "users.delete", "invites.manage", "ip.manage",
-  "content.view", "content.delete", "content.import", "content.export", "reports.view", "reports.resolve", "media.view", "media.moderate",
+  "content.view", "content.private", "content.delete", "content.import", "content.export", "reports.view", "reports.resolve", "media.view", "media.moderate",
   "groups.view", "groups.manage", "settings.view", "settings.edit", "admins.manage", "plugins.view", "plugins.manage", "plugins.use", "audit.view",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];

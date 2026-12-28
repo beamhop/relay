@@ -105,7 +105,12 @@ section!(Blossom {
     /// 0: unlimited
     default_quota_bytes: u64 = 1 << 30,
     allowed_mime_types: Vec<String> = ["image/*", "video/*", "audio/*", "application/pdf"].map(String::from).into(),
-    upload_access: Who = Who::Members,
+    /// keys are free, so a quota per person holds nobody back once everyone may upload
+    upload_access: Who = Who::Admins,
+    /// for all uploads together; 0: unlimited
+    max_total_bytes: u64 = 100 << 30,
+    /// no upload may leave less than this on the disk they're received on; 0: don't look
+    min_free_bytes: u64 = 1 << 30,
     strip_exif: bool = false,
     thumbnails: bool = true,
     require_approval: bool = false,

@@ -244,11 +244,16 @@ fn client_ip(app: &App, h: &HeaderMap, peer: IpAddr) -> (IpAddr, bool) {
     (ip.map_or(peer, canonical), local)
 }
 
+/// A NIP-86 request, which only goes to one address. The type alone proves nothing: anyone can send it with anything.
+fn is_rpc(method: &Method, path: &str, h: &HeaderMap) -> bool {
+    method == Method::POST && path == "/" && !h.contains_key(header::UPGRADE) && h.get(header::CONTENT_TYPE).is_some_and(|c| c.as_bytes().starts_with(b"application/nostr+json+rpc"))
+}
+
 async fn handle(app: Arc<App>, mut r: Request<Incoming>, peer: IpAddr) -> Resp {
     let (ip, local) = client_ip(&app, r.headers(), peer);
     let path = r.uri().path().to_string();
     let probe = path.starts_with("/health") || path == "/metrics";
-    let admin = path == "/admin" || path.starts_with("/admin/") || path == "/mcp" || path.starts_with("/oauth/") || r.headers().get("content-type").is_some_and(|c| c.as_bytes().starts_with(b"application/nostr+json+rpc"));
+    let admin = path == "/admin" || path.starts_with("/admin/") || path == "/mcp" || path.starts_with("/oauth/") || is_rpc(r.method(), &path, r.headers());
     if app.stopping.load(Relaxed) && !probe {
         return with(reply(503, "text/plain", "shutting down"), &[("retry-after", "5")]);
     }
@@ -320,7 +325,7 @@ async fn route(app: Arc<App>, r: Req) -> Resp {
             if r.method == Method::OPTIONS {
                 return cors(empty(204));
             }
-            if r.method == Method::POST && r.header("content-type").is_some_and(|c| c.starts_with("application/nostr+json+rpc")) && app.cfg().admin {
+            if is_rpc(&r.method, &r.path, &r.headers) && app.cfg().admin {
                 return cors(crate::admin::nip86(app, r).await);
             }
             if !get {
